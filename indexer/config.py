@@ -71,9 +71,19 @@ PROXY_TIMEOUT = _int("PROXY_TIMEOUT", 12)                       # Sekunden je Up
 PROXY_MAX_PER_TITLE = _int("PROXY_MAX_PER_TITLE", 2)            # Cap je Titel + Auflösung
 PROXY_KEEP_UNKNOWN = _bool("PROXY_KEEP_UNKNOWN", False)         # Releases ohne Sprachangabe behalten
 PROXY_SELF = _bool("PROXY_SELF", True)                          # eigene DB als Quelle einbinden
+PROXY_PREFER_SELF = _bool("PROXY_PREFER_SELF", True)            # bei gleichem Namen: eigenes Release vorziehen …
+PROXY_SELF_MIN_COMPLETE = _int("PROXY_SELF_MIN_COMPLETE_PCT", 100) / 100  # … wenn mindestens so vollständig
 PROXY_PUBLIC_URL = os.environ.get("PROXY_PUBLIC_URL", "").rstrip("/")
 
+# Verfügbarkeitsprüfung im Nacht-Lauf: STAT auf Stichproben-Segmente, alle Server (Message-IDs)
+AVAIL_SAMPLES = _int("AVAIL_SAMPLES", 5)              # Stichproben je Release (über die Dateien verteilt)
+AVAIL_HIDE_MISSING = _int("AVAIL_HIDE_MISSING", 2)    # ab so vielen fehlenden Stichproben ausblenden
+AVAIL_RECHECK_DAYS = _int("AVAIL_RECHECK_DAYS", 3)    # erneut prüfen nach X Tagen
+AVAIL_MAX_SECONDS = _int("AVAIL_MAX_SECONDS", 900)    # Zeitbudget je Nacht-Lauf
+
 # TMDB (ID-Suche: imdbid/tvdbid/tmdbid -> deutscher + Originaltitel). v3-Key oder v4-Token.
+TMDB_ALT_COUNTRIES = tuple(c.strip().upper() for c in os.environ.get("TMDB_ALT_COUNTRIES", "DE,AT,CH,US,GB").split(",") if c.strip())
+TMDB_MAX_TITLES = _int("TMDB_MAX_TITLES", 8)          # deutsch + original + alternative zusammen
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 TMDB_LANGUAGE = os.environ.get("TMDB_LANGUAGE", "de-DE")
 TMDB_CACHE_DAYS = _int("TMDB_CACHE_DAYS", 30)
@@ -109,6 +119,9 @@ MIN_COMPLETE = _int("MIN_COMPLETE_PCT", 90) / 100  # nur Releases ab x % Vollst�
 MIN_SIZE_MB = _int("MIN_SIZE_MB", 50)
 
 NIGHTLY_AT = os.environ.get("NIGHTLY_AT", "03:00")
+# Läuft beim Nacht-Lauf ein Backfill: neue Releases werden trotzdem gescannt; der Rest
+# (Deobfuskation, Tiefe, Prune, Verfügbarkeit) wartet bis zu so viele Stunden auf dessen Ende.
+NIGHTLY_WAIT_HOURS = float(os.environ.get("NIGHTLY_WAIT_HOURS", "12"))
 TZ = os.environ.get("TZ", "Europe/Berlin")
 RUN_ON_START = _bool("RUN_ON_START", False)
 

@@ -6,6 +6,7 @@ import argparse
 import email.utils
 import logging
 import queue
+import sqlite3
 import threading
 import time
 import zlib
@@ -16,6 +17,19 @@ from .nntp import NNTPError, connect_server
 
 log = logging.getLogger("scan")
 MAX_RETRIES = 3
+
+
+def _retry_sleep(seconds):
+    """Pause zwischen Verbindungsversuchen (eigene Funktion, damit Tests sie gezielt abschalten)."""
+    time.sleep(seconds)
+
+
+DB_LOCK_RETRIES = 20  # Versuche je Block bei "database is locked" (Backfill schreibt parallel)
+
+
+def db_locked(e):
+    msg = str(e).lower()
+    return isinstance(e, sqlite3.OperationalError) and ("locked" in msg or "busy" in msg)
 
 # Ø Bytes pro Segment je Gruppe (gleitender Durchschnitt); Schätzung, wenn XOVER
 # das Bytes-Feld nicht liefert. Startwert: 400 KB, wie für Usenet-Segmente üblich.
@@ -91,14 +105,15 @@ class Scanner:
         rid = self.cache.get(rkey)
         if rid:
             return rid
-        season, episode = normalize.season_episode(title)
-        cat = normalize.category(title, season)
+        season, episode, episode_end = normalize.episode_info(title)
+        cat = normalize.category(title, season, episode)
         words = normalize.title_words(title)
         # ON CONFLICT: dasselbe Release kann parallel aus einer Cross-Post-Gruppe kommen
         self.db.execute(
-            "INSERT INTO releases(rkey,title,title_compact,title_words,grp,category,season,episode,poster,"
-            "first_msgid,posted,added) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rkey) DO NOTHING",
-            (rkey, title, tc, words, grp, cat, season, episode, poster, msgid, posted, int(time.time())),
+            "INSERT INTO releases(rkey,title,title_compact,title_words,grp,category,season,episode,episode_end,"
+            "parse_v,poster,first_msgid,posted,added) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rkey) DO NOTHING",
+            (rkey, title, tc, words, grp, cat, season, episode, episode_end, db.PARSE_V, poster, msgid, posted,
+             int(time.time())),
         )
         rid = self.db.execute("SELECT id FROM releases WHERE rkey=?", (rkey,)).fetchone()[0]
         if len(self.cache) > 200000:
@@ -190,20 +205,31 @@ class Scanner:
         while start <= end:
             stop = min(start + config.XOVER_BLOCK - 1, end)
             rows = self.nntp.xover(start, stop)
-            # Schreib-Lock nur für die (kurze) Verarbeitung, nicht während XOVER
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                hits, new = self.process(grp, rows)
-                self.db.execute(
-                    "INSERT INTO state(grp,last_article,updated) VALUES(?,?,?)"
-                    " ON CONFLICT(grp) DO UPDATE SET last_article=excluded.last_article, updated=excluded.updated",
-                    (grp, stop, int(time.time())),
-                )
-                self.db.execute("COMMIT")
-            except BaseException:
-                self.db.execute("ROLLBACK")
-                self.cache.clear()  # IDs aus der zurückgerollten Transaktion sind ungültig
-                raise
+            # Schreib-Lock nur für die (kurze) Verarbeitung, nicht während XOVER.
+            # Gesperrte DB (paralleler Backfill) -> denselben Block nach kurzer Pause erneut.
+            for attempt in range(1, DB_LOCK_RETRIES + 1):
+                try:
+                    self.db.execute("BEGIN IMMEDIATE")
+                    try:
+                        hits, new = self.process(grp, rows)
+                        self.db.execute(
+                            "INSERT INTO state(grp,last_article,updated) VALUES(?,?,?)"
+                            " ON CONFLICT(grp) DO UPDATE SET last_article=excluded.last_article,"
+                            " updated=excluded.updated",
+                            (grp, stop, int(time.time())),
+                        )
+                        self.db.execute("COMMIT")
+                    except BaseException:
+                        self.db.execute("ROLLBACK")
+                        self.cache.clear()  # IDs aus der zurückgerollten Transaktion sind ungültig
+                        raise
+                    break
+                except sqlite3.OperationalError as e:
+                    if not db_locked(e) or attempt == DB_LOCK_RETRIES:
+                        raise
+                    log.warning("%s: DB gesperrt (Versuch %d/%d) – Block %d-%d gleich nochmal",
+                                grp, attempt, DB_LOCK_RETRIES, start, stop)
+                    _retry_sleep(min(5 * attempt, 30))
             total_hits += hits
             total_new += new
             log.info("%s: %d-%d  xover=%d  deutsch=%d  neu=%d", grp, start, stop, len(rows), hits, new)
@@ -230,7 +256,7 @@ def connect_to(srv):
             last = e
             log.error("%s (%s) fehlgeschlagen (%d/%d): %s", srv["host"], srv["name"], attempt, MAX_RETRIES, e)
             if attempt < MAX_RETRIES:
-                time.sleep(5 * attempt)
+                _retry_sleep(5 * attempt)
     raise ServerUnavailable(f"{srv['host']} ({srv['name']}) nicht erreichbar – letzter Fehler: {last}")
 
 
@@ -255,7 +281,7 @@ def _connect():
                 log.error("%s (%s) fehlgeschlagen (%d/%d): %s", srv["host"], srv["name"],
                           attempt, MAX_RETRIES, e)
                 if attempt < MAX_RETRIES:
-                    time.sleep(5 * attempt)
+                    _retry_sleep(5 * attempt)
     raise ServerUnavailable(f"Kein NNTP-Server erreichbar – letzter Fehler: {last}")
 
 

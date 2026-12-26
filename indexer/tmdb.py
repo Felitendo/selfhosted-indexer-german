@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import time
 import urllib.error
 import urllib.parse
@@ -66,13 +67,35 @@ def _titles(obj, kind):
         if n and n.strip() and n.strip().lower() not in (x.lower() for x in out):
             out.append(n.strip())
     year = int(date[:4]) if date[:4].isdigit() else None
-    return {"titles": out, "year": year} if out else None
+    return {"titles": out, "year": year, "id": obj.get("id")} if out else None
+
+
+def _with_alternatives(res, kind):
+    """Alternative Titel (z. B. "Drei Engel für Charlie" neben "3 Engel für Charlie") aus den
+    Ländern TMDB_ALT_COUNTRIES ergänzen – höchstens TMDB_MAX_TITLES insgesamt."""
+    if not res or not res.get("id") or not config.TMDB_ALT_COUNTRIES:
+        return res
+    alt = _get(f"/{'movie' if kind == 'movie' else 'tv'}/{int(res['id'])}/alternative_titles", {}) or {}
+    entries = alt.get("titles") or alt.get("results") or []
+    order = {c: i for i, c in enumerate(config.TMDB_ALT_COUNTRIES)}
+    entries = sorted((e for e in entries if e.get("iso_3166_1") in order and (e.get("title") or "").strip()),
+                     key=lambda e: order[e["iso_3166_1"]])
+    seen = {re.sub(r"[^a-z0-9]", "", t.lower()) for t in res["titles"]}
+    for e in entries:
+        if len(res["titles"]) >= config.TMDB_MAX_TITLES:
+            break
+        t = e["title"].strip()
+        key = re.sub(r"[^a-z0-9]", "", t.lower())
+        if key and key not in seen:
+            seen.add(key)
+            res["titles"].append(t)
+    return res
 
 
 def _lookup(kind, imdbid=None, tvdbid=None, tmdbid=None):
     lang = {"language": config.TMDB_LANGUAGE}
     if tmdbid:
-        return _titles(_get(f"/{'movie' if kind == 'movie' else 'tv'}/{int(tmdbid)}", lang), kind)
+        return _with_alternatives(_titles(_get(f"/{'movie' if kind == 'movie' else 'tv'}/{int(tmdbid)}", lang), kind), kind)
     if imdbid:
         res = _get(f"/find/{imdbid}", {**lang, "external_source": "imdb_id"})
     elif tvdbid:
@@ -82,7 +105,7 @@ def _lookup(kind, imdbid=None, tvdbid=None, tmdbid=None):
     if not res:
         return None
     hits = res.get("movie_results" if kind == "movie" else "tv_results") or []
-    return _titles(hits[0], kind) if hits else None
+    return _with_alternatives(_titles(hits[0], kind), kind) if hits else None
 
 
 def resolve(conn, kind, params):
@@ -100,7 +123,7 @@ def resolve(conn, kind, params):
     if not ids:
         return None
     (src, val), = ids.items()
-    k = f"{kind}:{src}:{val}"
+    k = f"v2:{kind}:{src}:{val}"  # v2 = mit alternativen Titeln (ältere Einträge ohne werden neu geholt)
     row = conn.execute("SELECT v, fetched FROM tmdb_cache WHERE k=?", (k,)).fetchone()
     now = int(time.time())
     if row:
@@ -111,11 +134,85 @@ def resolve(conn, kind, params):
     if not config.TMDB_API_KEY:
         return None
     v = _lookup(kind, **ids)
-    try:
-        conn.execute("INSERT INTO tmdb_cache(k, v, fetched) VALUES(?,?,?) "
-                     "ON CONFLICT(k) DO UPDATE SET v=excluded.v, fetched=excluded.fetched",
-                     (k, json.dumps(v or {}), now))
-        conn.commit()
-    except Exception as e:  # Cache ist nur Optimierung
-        log.debug("tmdb_cache: %s", e)
+    _cache_put(conn, k, v or {})
     return v
+
+
+# ---------- Freitext -> deutsche Titel (Clients, die nur den Titel schicken) ----------
+
+YEAR_RE = re.compile(r"^(.*?)[\s._-]+((?:19|20)\d{2})$")
+
+
+def _compact(s):
+    from .normalize import compact
+    return compact(s or "")
+
+
+def _cache_get(conn, k):
+    row = conn.execute("SELECT v, fetched FROM tmdb_cache WHERE k=?", (k,)).fetchone()
+    if not row:
+        return None
+    v = json.loads(row[0])
+    ttl = config.TMDB_CACHE_DAYS * 86400 if v else NEG_TTL
+    return v if time.time() - row[1] < ttl else None
+
+
+def _cache_put(conn, k, v):
+    """Cache schreiben – über eine EIGENE Verbindung mit kurzer Wartezeit: hält gerade ein
+    Backfill die Schreibsperre, wird lieber nicht gecacht, als die Suche warten zu lassen."""
+    try:
+        path = conn.execute("PRAGMA database_list").fetchone()[2]
+        w = sqlite3.connect(path, timeout=0.3)
+        try:
+            w.execute("INSERT INTO tmdb_cache(k, v, fetched) VALUES(?,?,?) "
+                      "ON CONFLICT(k) DO UPDATE SET v=excluded.v, fetched=excluded.fetched",
+                      (k, json.dumps(v), int(time.time())))
+            w.commit()
+        finally:
+            w.close()
+    except Exception as e:  # Cache ist nur Optimierung
+        log.debug("tmdb_cache nicht geschrieben: %s", e)
+
+
+def query_titles(conn, kind, q):
+    """Freitext (z. B. AIOStreams: "revenge 2026") -> zusätzliche Suchalternativen.
+
+    Sucht bei TMDB (en-US) nach genau diesem Titel – nur Treffer, deren englischer Titel
+    oder Originaltitel EXAKT passt (und bei Filmen das Jahr ±1), höchstens 2 – und liefert
+    deren deutsche Titel samt Varianten; bei Filmen mit Jahr ("Süße Rache 2026"). Leer ohne
+    TMDB-Key, ohne passenden Treffer oder bei Fehlern."""
+    q = (q or "").strip()
+    if not config.TMDB_API_KEY or not q:
+        return []
+    m = YEAR_RE.match(q)
+    title, year = (m.group(1).strip(), int(m.group(2))) if m else (q, None)
+    want = _compact(title)
+    if len(want) < 2:
+        return []
+    k = f"v2:q:{kind}:{want}:{year or ''}"
+    ids = _cache_get(conn, k)
+    if ids is None:
+        params = {"query": title, "language": "en-US", "include_adult": "false"}
+        if year:
+            params["year" if kind == "movie" else "first_air_date_year"] = str(year)
+        res = _get(f"/search/{'movie' if kind == 'movie' else 'tv'}", params)
+        if res is None:
+            return []  # Fehler: nicht cachen, beim nächsten Mal erneut versuchen
+        ids = []
+        for r in (res.get("results") or [])[:10]:
+            names = (r.get("title"), r.get("original_title")) if kind == "movie" else (r.get("name"), r.get("original_name"))
+            if not any(_compact(n) == want for n in names if n):
+                continue
+            date = r.get("release_date" if kind == "movie" else "first_air_date") or ""
+            if kind == "movie" and year and date[:4].isdigit() and abs(int(date[:4]) - year) > 1:
+                continue
+            ids.append(r["id"])
+            if len(ids) >= 2:
+                break
+        _cache_put(conn, k, ids)
+    out = []
+    for tid in ids:
+        res = resolve(conn, kind, {"tmdbid": str(tid)})
+        for t in (res or {}).get("titles", []):
+            out.append(f"{t} {year}" if (year and kind == "movie") else t)
+    return out

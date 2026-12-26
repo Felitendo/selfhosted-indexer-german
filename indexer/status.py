@@ -5,6 +5,7 @@ Eigenständiger Container, Port 8080 -> Host PROXY-ungestört.
 
 python -m indexer.status   (Container: deutsch-indexer-status-1)
 """
+import hmac
 import html
 import json
 import logging
@@ -14,7 +15,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-from . import backfill, config, db  # db/backfill nur für Konstanten/Zuordnung (Verbindung bleibt read-only)
+from . import backfill, config, db, jobs  # Lesen read-only; Schreiben nur Aufträge (jobs) mit API-Key
 
 log = logging.getLogger("status")
 
@@ -45,6 +46,13 @@ th{color:var(--mut);font-weight:500;font-size:12px;text-transform:uppercase;lett
 .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:12px;margin-bottom:20px}
 .srv{display:grid;grid-template-columns:90px 1fr 260px;gap:10px;align-items:center;font-size:12px;color:var(--mut);margin-top:6px}
 .srv .bar{margin:0;height:8px}
+.form{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:flex-end;font-size:13px}
+.form label{display:flex;flex-direction:column;gap:4px;color:var(--mut);font-size:12px}
+.form input,.form select{background:#0f1115;color:var(--txt);border:1px solid #2c3340;border-radius:8px;padding:6px 8px;font:inherit}
+.form input[type=number]{width:90px}.grps{display:flex;flex-wrap:wrap;gap:4px 12px;max-width:640px}
+.grps label{flex-direction:row;align-items:center;gap:4px;color:var(--txt)}
+button{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:7px 14px;font:inherit;cursor:pointer}
+button.sec{background:#2c3340;padding:3px 10px;font-size:12px}
 .ok{color:var(--ok)}.err{color:#ff6b6b}.run{color:var(--warn)}
 </style></head><body>
 <h1>Deutsch-Indexer</h1>
@@ -73,6 +81,16 @@ th{color:var(--mut);font-weight:500;font-size:12px;text-transform:uppercase;lett
   <tbody id="runs"></tbody></table>
 </div>
 </div>
+<div class="card" id="ctl" style="margin-bottom:20px">
+  <div class="k">Backfill erweitern</div>
+  <div class="s" style="margin:4px 0 10px">Der Zweitserver übernimmt alles Offene im Zeitraum (über das Datum in seine eigenen
+  Artikelnummern umgerechnet), der Primärserver scannt nur selbst. Erledigte Blöcke werden übersprungen. Mehr Verbindungen nur
+  im Rahmen deines Provider-Tarifs. Läuft schon ein Backfill oder der Nacht-Lauf, wartet der Auftrag.</div>
+  <div id="ctlform" class="form"></div>
+  <div id="ctlmsg" class="s" style="margin-top:8px"></div>
+  <table style="margin-top:10px"><thead><tr><th>#</th><th>angefordert</th><th>Server</th><th>Tage</th><th>Gruppen</th><th>Verb.</th><th>Status</th><th>Info</th><th></th></tr></thead>
+  <tbody id="jobs"></tbody></table>
+</div>
 <div class="card">
   <div class="k">Neueste abrufbare Releases</div>
   <table><thead><tr><th>Titel</th><th>Gruppe</th><th>Größe</th><th>Datum</th></tr></thead>
@@ -81,6 +99,7 @@ th{color:var(--mut);font-weight:500;font-size:12px;text-transform:uppercase;lett
 <script>
 async function poll(){
   const d = await (await fetch('/data')).json();
+  window.__last = d;
   document.getElementById('apiurl').textContent = d.api_url;
   const bf = document.getElementById('bf');
   if (d.backfill){
@@ -112,6 +131,52 @@ async function poll(){
   rels.innerHTML = d.releases.map(r =>
     `<tr><td>${r.t}</td><td class="mut">${r.g}</td><td>${r.s}</td><td class="mut">${r.d}</td></tr>`).join('');
 }
+let ctlBuilt = false;
+function buildCtl(c){
+  if (!c.enabled){ ctlform.innerHTML = '<span class="mut">Steuerung aus: im Stack ist kein API_KEY gesetzt.</span>'; return; }
+  const srv = c.servers.map((s,i) => `<option value="${s.name}" ${!s.primary ? 'selected' : ''}>${s.name}${s.rate ? ' – zuletzt '+s.rate.toLocaleString('de')+'/s' : ''}</option>`).join('');
+  const grps = c.groups.map(g => `<label><input type="checkbox" name="grp" value="${g.g}" ${g.default ? 'checked' : ''}>${g.short}</label>`).join('');
+  ctlform.innerHTML = `
+    <label>Server<select id="f_srv">${srv}</select></label>
+    <label>Zeitraum (Tage zurück)<input id="f_days" type="number" min="1" max="${c.max_days}" value="90"></label>
+    <label>Verbindungen<input id="f_conn" type="number" min="1" max="${c.max_conn}"></label>
+    <label>API-Key<input id="f_key" type="password" autocomplete="off" placeholder="wie in Sonarr/Radarr"></label>
+    <button id="f_go">Auftrag starten</button>
+    <div class="grps" style="flex-basis:100%">${grps}</div>`;
+  const setConn = () => { const s = c.servers.find(x => x.name === f_srv.value); f_conn.value = s ? s.connections : 6; };
+  f_srv.onchange = setConn; setConn();
+  f_key.value = sessionStorage.getItem('ix_key') || '';
+  f_go.onclick = async () => {
+    sessionStorage.setItem('ix_key', f_key.value);
+    const groups = [...document.querySelectorAll('input[name=grp]:checked')].map(x => x.value);
+    const r = await fetch('/jobs', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({apikey: f_key.value, server: f_srv.value, days: f_days.value, connections: f_conn.value, groups})});
+    const j = await r.json();
+    ctlmsg.innerHTML = j.ok ? `<span class="ok">Auftrag #${j.id} eingereiht.</span>` : `<span class="err">${j.error}</span>`;
+    poll();
+  };
+  ctlBuilt = true;
+}
+async function cancelJob(id){
+  const r = await fetch('/jobs/cancel', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({apikey: (document.getElementById('f_key')||{}).value || sessionStorage.getItem('ix_key') || '', id})});
+  const j = await r.json();
+  ctlmsg.innerHTML = j.ok ? `<span class="ok">Auftrag #${id}: Abbruch angefordert.</span>` : `<span class="err">${j.error}</span>`;
+  poll();
+}
+const _poll = poll;
+poll = async function(){
+  await _poll();
+  const d = window.__last;
+  if (!d || !d.control) return;
+  if (!ctlBuilt) buildCtl(d.control);
+  const cls = {fertig:'ok', fehler:'err', abgebrochen:'mut', 'läuft':'run', wartet:'run', abbrechen:'run'};
+  const jh = d.control.jobs.map(j => `<tr><td>${j.id}</td><td class="mut">${j.req}</td><td>${j.server}</td><td>${j.days}</td>
+    <td>${j.groups}</td><td>${j.connections}</td><td class="${cls[j.status]||''}">${j.status}</td><td class="mut">${j.info}</td>
+    <td>${['wartet','läuft'].includes(j.status) ? `<button class="sec" onclick="cancelJob(${j.id})">Abbrechen</button>` : ''}</td></tr>`).join('')
+    || '<tr><td class="mut" colspan="9">noch keine Aufträge</td></tr>';
+  if (jh !== jobs.dataset.h) { jobs.innerHTML = jh; jobs.dataset.h = jh; }  // nur bei Änderung: Buttons bleiben klickbar
+};
 poll(); setInterval(poll, 2000);
 </script></body></html>"""
 
@@ -143,6 +208,9 @@ def data():
             "SELECT SUM(title=''), SUM(title!='' AND complete<?), "
             "SUM(title!='' AND complete>=? AND size>0 AND size<?) FROM releases",
             (config.MIN_COMPLETE, config.MIN_COMPLETE, config.MIN_SIZE_MB * 1_000_000)).fetchone()
+        gone = _opt(c, "SELECT SUM(avail_missing >= ?) AS n, SUM(avail_checked IS NOT NULL) AS chk FROM releases",
+                    (config.AVAIL_HIDE_MISSING,))
+        n_gone, n_checked = (gone[0]["n"] or 0, gone[0]["chk"] or 0) if gone else (0, 0)
         n_24 = c.execute("SELECT COUNT(*) FROM releases WHERE posted>?", (now - 86400,)).fetchone()[0]
         pc, ps, free = (c.execute(f"PRAGMA {p}").fetchone()[0] for p in ("page_count", "page_size", "freelist_count"))
         db_mb, free_mb = pc * ps / 1e6, free * ps / 1e6
@@ -180,18 +248,37 @@ def data():
                  "ok": r["ok"], "info": html.escape(r["info"] or "")}
                 for r in _opt(c, "SELECT * FROM runs ORDER BY id DESC LIMIT 8")]
         n_tmdb = _opt(c, "SELECT COUNT(*) AS n FROM tmdb_cache")
+        rates = {p["name"]: p["done"] / max(p["updated"] - p["started"], 1)
+                 for p in _opt(c, "SELECT * FROM bf_progress")}
+        done_groups = {g for g in config.groups()
+                       if _opt(c, "SELECT 1 FROM bf_done WHERE k LIKE ? LIMIT 1", (f"%{g}:%",))}
+        control = {
+            "enabled": bool(config.API_KEY),
+            "servers": [{"name": s["name"], "primary": s["primary"], "connections": s["connections"],
+                         "rate": round(rates[s["name"]]) if s["name"] in rates else None}
+                        for s in config.servers()],
+            "groups": [{"g": g, "short": short(g), "default": g in done_groups} for g in config.groups()],
+            "max_days": jobs.MAX_DAYS, "max_conn": jobs.MAX_CONNECTIONS,
+            "jobs": [{"id": j["id"], "req": when(j["requested"]), "status": j["status"],
+                      "info": html.escape(j["info"] or ""), **{k: v for k, v in json.loads(j["params"]).items()
+                                                               if k in ("server", "days", "connections")},
+                      "groups": len(json.loads(j["params"]).get("groups", []))}
+                     for j in _opt(c, "SELECT * FROM jobs ORDER BY id DESC LIMIT 8")],
+        }
         servers = config.servers()
         out = {
             "api_url": f"http://<SERVER-IP>:{config.LISTEN_PORT}/api",
             "backfill": bf,
             "groups": groups,
             "runs": runs,
+            "control": control,
             "cards": [
                 {"k": "Releases gesamt", "v": f"{n_rel:,}".replace(",", "."),
                  "s": f"{n_24:,} in den letzten 24 h".replace(",", ".")},
                 {"k": "Abrufbar (wie API)", "v": fmt(n_vis),
                  "s": f"≥{config.MIN_COMPLETE:.0%}, ≥{config.MIN_SIZE_MB} MB · ausgeblendet: "
-                      f"{fmt(n_unnamed)} unbenannt, {fmt(n_incomplete)} unvollständig, {fmt(n_small)} zu klein"},
+                      f"{fmt(n_unnamed)} unbenannt, {fmt(n_incomplete)} unvollständig, {fmt(n_small)} zu klein, "
+                      f"{fmt(n_gone)} beim Provider weg ({fmt(n_checked)} geprüft)"},
                 {"k": "Artikel (Segmente)", "v": f"{n_art:,}".replace(",", ".")},
                 {"k": "Datenbank", "v": f"{db_mb - free_mb:.0f} MB belegt",
                  "s": f"Datei {db_mb:.0f} MB, davon {free_mb:.0f} MB frei (wird wiederverwendet; VACUUM verkleinert)"},
@@ -213,7 +300,44 @@ def data():
         c.close()
 
 
+def _authorized(key):
+    return bool(config.API_KEY) and hmac.compare_digest(str(key or ""), config.API_KEY)
+
+
 class Handler(BaseHTTPRequestHandler):
+    def _json(self, status, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        if path not in ("/jobs", "/jobs/cancel"):
+            return self._json(404, {"ok": False, "error": "unbekannt"})
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 20_000:
+            return self._json(413, {"ok": False, "error": "zu groß"})
+        try:
+            p = json.loads(self.rfile.read(n) or b"{}")
+        except ValueError:
+            return self._json(400, {"ok": False, "error": "ungültiges JSON"})
+        if not config.API_KEY:
+            return self._json(403, {"ok": False, "error": "Steuerung aus: API_KEY ist nicht gesetzt"})
+        if not _authorized(p.get("apikey")):
+            log.warning("Dashboard-Auftrag mit falschem API-Key von %s abgelehnt", self.address_string())
+            return self._json(403, {"ok": False, "error": "falscher API-Key"})
+        try:
+            if path == "/jobs":
+                return self._json(200, {"ok": True, "id": jobs.request(p)})
+            jobs.cancel(int(p.get("id")))
+            return self._json(200, {"ok": True})
+        except (ValueError, TypeError) as e:
+            return self._json(400, {"ok": False, "error": str(e)})
+
     server_version = "DeutschIndexerStatus/1.0"
 
     def log_message(self, fmt, *args):

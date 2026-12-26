@@ -22,6 +22,7 @@ import logging
 import os
 import queue
 import shutil
+import signal
 import sqlite3
 import threading
 import time
@@ -30,10 +31,18 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import config, db
 from .nntp import NNTPError
-from .scan import MAX_RETRIES, Scanner, ServerUnavailable, connect_to
+from .scan import DB_LOCK_RETRIES, MAX_RETRIES, Scanner, ServerUnavailable, connect_to, db_locked
 
 log = logging.getLogger("backfill")
 CHUNK = 250_000  # Artikel pro Aufgabe; innerhalb davon Blöcke à XOVER_BLOCK
+# Gesetzt durch SIGTERM (docker stop, Abbrechen im Dashboard): Worker hören nach dem
+# aktuellen Block auf, der Lauf wird als "abgebrochen" eingetragen.
+STOP = threading.Event()
+
+
+def _on_sigterm(signum, frame):
+    log.warning("Stopp-Signal erhalten – beende nach dem aktuellen Block (Fortschritt bleibt erhalten)")
+    STOP.set()
 
 
 def bf_state(op, **kw):
@@ -51,8 +60,6 @@ def bf_state(op, **kw):
             for key, (name, total) in (kw.get("per_srv") or {}).items():
                 conn.execute("INSERT INTO bf_progress(srv,name,total,started,updated) VALUES(?,?,?,?,?)",
                              (key, name, total, now, now))
-        elif op == "add":
-            conn.execute("UPDATE bf_state SET total=total+?, updated=? WHERE id=1", (kw["total"], now))
         elif op == "done":
             conn.execute(
                 "UPDATE bf_state SET done=done+?, releases_found=releases_found+?, "
@@ -187,91 +194,170 @@ def uncovered(intervals, a, b):
     return out
 
 
-def _worker(srv, todo, stop):
+# Robustheit (26.12.2026): DB-Sperren zählen nicht als Fehlversuch, Verbindungsabbrüche bekommen
+# wachsende Pausen, ein gescheiterter Abschnitt beendet den Worker nicht, und am Ende gibt es
+# einen zweiten Durchgang für alles Gescheiterte/Liegengebliebene.
+NET_BACKOFF = (5, 15, 30)            # Pausen (s) nach Netzwerkfehlern, je Versuch
+RETRY_PASS_PAUSE = config._int("BACKFILL_RETRY_PAUSE", 30)  # Pause vor dem zweiten Durchgang
+
+
+def _pause(seconds):
+    """Unterbrechbare Pause (Stopp-Signal beendet sie sofort); in Tests ersetzbar."""
+    STOP.wait(seconds)
+
+
+def _locked(e):
+    return db_locked(e)
+
+
+def _store_block(conn, scanner, srv, grp, pos, rows, tag):
+    """Block in EINER Transaktion speichern; bei belegter DB warten und erneut versuchen,
+    ohne die Netzwerk-Versuche zu verbrauchen."""
+    for n in range(1, DB_LOCK_RETRIES + 1):
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as e:
+            if not _locked(e) or STOP.is_set():
+                raise
+            log.warning("%s %s: DB belegt (%s) – Block %d erneut in %d s (%d/%d)", tag, grp, e, pos,
+                        min(5 * n, 30), n, DB_LOCK_RETRIES)
+            _pause(min(5 * n, 30))
+            continue
+        try:
+            hits, new = scanner.process(grp, rows)
+            conn.execute("INSERT OR IGNORE INTO bf_done(k) VALUES(?)", (bf_key(srv, grp, pos),))
+            conn.execute("COMMIT")
+            return hits, new
+        except sqlite3.OperationalError as e:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.OperationalError:
+                pass
+            scanner.cache.clear()
+            if not _locked(e) or STOP.is_set():
+                raise
+            log.warning("%s %s: DB belegt beim Schreiben – Block %d erneut (%d/%d)", tag, grp, pos, n, DB_LOCK_RETRIES)
+            _pause(min(5 * n, 30))
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.OperationalError:
+                pass
+            scanner.cache.clear()
+            raise
+    raise sqlite3.OperationalError(f"database is locked (Block {pos}, {DB_LOCK_RETRIES} Versuche)")
+
+
+def _scan_task(conn, nntp, srv, grp, start, end, tag):
+    """Eine Aufgabe (grp, start, end) abarbeiten. Erledigte Blöcke werden übersprungen –
+    ein erneuter Versuch derselben Aufgabe macht also dort weiter, wo der letzte aufhörte."""
+    xb = config.XOVER_BLOCK
+    nntp.group(grp)
+    scanner = Scanner(conn, nntp)
+    done = done_intervals(conn, srv, grp)
+    pos = start - start % xb
+    while pos <= end:
+        if STOP.is_set():
+            return False
+        block_end = pos + xb - 1
+        counted = min(block_end, end) - max(pos, start) + 1  # Anteil an dieser Aufgabe
+        if not covered(done, pos, block_end):
+            rows = nntp.xover(pos, block_end)
+            hits, new = _store_block(conn, scanner, srv, grp, pos, rows, tag)
+            log.info("%s %s: %d-%d xover=%d deutsch=%d neu=%d", tag, grp, pos, block_end, len(rows), hits, new)
+            bf_state("done", conn=conn, artikel=counted, hits=hits, neu=new, srv=srv["key"])
+        else:
+            bf_state("done", conn=conn, artikel=counted, srv=srv["key"])  # Restart: trotzdem zählen
+        pos = block_end + 1
+    return True
+
+
+def _worker(srv, todo, stop, failed):
     """Arbeitet Aufgaben (grp, start, end) für GENAU einen Server ab; Reconnect nur dorthin.
 
     Blöcke liegen auf festen Grenzen (Vielfache von XOVER_BLOCK), damit ein Neustart mit
-    verschobenem Planstart dieselben Marken wiederfindet."""
+    verschobenem Planstart dieselben Marken wiederfindet. Eine Aufgabe, die nach
+    MAX_RETRIES Netzwerkfehlern scheitert, kommt nach `failed` – der Worker macht mit der
+    nächsten weiter. Nur wenn der Server gar nicht erreichbar ist, hört der Worker auf."""
     conn = db.connect(autocommit=True)
     nntp = None
     tag = f"{threading.current_thread().name}@{srv['name']}"
-    xb = config.XOVER_BLOCK
     try:
         while not stop.is_set():
             try:
-                grp, start, end = todo.get_nowait()
+                task = todo.get_nowait()
             except queue.Empty:
                 return
+            grp, start, end = task
+            ok = False
             for attempt in range(1, MAX_RETRIES + 1):
                 try:
                     if nntp is None:
                         nntp = connect_to(srv)
-                    nntp.group(grp)
-                    scanner = Scanner(conn, nntp)
-                    done = done_intervals(conn, srv, grp)
-                    pos = start - start % xb
-                    while pos <= end:
-                        if stop.is_set():
-                            return
-                        block_end = pos + xb - 1
-                        counted = min(block_end, end) - max(pos, start) + 1  # Anteil an dieser Aufgabe
-                        if not covered(done, pos, block_end):
-                            rows = nntp.xover(pos, block_end)
-                            conn.execute("BEGIN IMMEDIATE")
-                            try:
-                                hits, new = scanner.process(grp, rows)
-                                conn.execute("INSERT OR IGNORE INTO bf_done(k) VALUES(?)",
-                                             (bf_key(srv, grp, pos),))
-                                conn.execute("COMMIT")
-                            except BaseException:
-                                conn.execute("ROLLBACK")
-                                scanner.cache.clear()
-                                raise
-                            log.info("%s %s: %d-%d xover=%d deutsch=%d neu=%d", tag, grp,
-                                     pos, block_end, len(rows), hits, new)
-                            bf_state("done", conn=conn, artikel=counted, hits=hits, neu=new, srv=srv["key"])
-                        else:
-                            # schon erledigt (Restart): trotzdem als Fortschritt zählen
-                            bf_state("done", conn=conn, artikel=counted, srv=srv["key"])
-                        pos = block_end + 1
+                    ok = _scan_task(conn, nntp, srv, grp, start, end, tag)
                     break
-                except sqlite3.OperationalError as e:  # z. B. "database is locked" (VACUUM, Aufräumen)
-                    log.warning("%s %s: DB belegt (%s) – erneuter Versuch", tag, grp, e)
-                    time.sleep(10 * attempt)
-                except (OSError, ConnectionError, NNTPError, zlib.error) as e:
-                    log.error("%s %s: Fehler (Versuch %d/%d): %s – reconnect", tag, grp,
-                              attempt, MAX_RETRIES, e)
+                except ServerUnavailable as e:
+                    log.error("%s: %s – Aufgabe %s %d-%d zurückgestellt, Worker endet", tag, e, grp, start, end)
+                    failed.append((srv, grp, start, end))
+                    return
+                except (OSError, ConnectionError, NNTPError, zlib.error, sqlite3.OperationalError) as e:
+                    wait = NET_BACKOFF[min(attempt, len(NET_BACKOFF)) - 1]
+                    log.error("%s %s: Fehler (Versuch %d/%d): %s – neu verbinden in %d s", tag, grp,
+                              attempt, MAX_RETRIES, e, wait)
                     if nntp:
                         nntp.quit()
-                    nntp = connect_to(srv)  # gleicher Server, nie Failover (Nummern!)
-            else:
-                # nach MAX_RETRIES nicht still weitermachen: Lauf gilt als unvollständig
-                raise ServerUnavailable(f"{srv['name']} {grp} {start}-{end}: nach {MAX_RETRIES} Versuchen aufgegeben")
+                        nntp = None  # gleicher Server beim nächsten Versuch, nie Failover (Nummern!)
+                    if attempt < MAX_RETRIES and not stop.is_set():
+                        _pause(wait)
+            if not ok and not stop.is_set():
+                log.error("%s %s %d-%d: nach %d Versuchen zurückgestellt – zweiter Durchgang am Ende",
+                          tag, grp, start, end, MAX_RETRIES)
+                failed.append((srv, grp, start, end))
     finally:
         if nntp:
             nntp.quit()
         conn.close()
 
 
-def _execute(tasks, workers_for, prefix):
-    """tasks: Liste (srv, grp, start, end). Ein Worker-Pool je Server, alle parallel.
-    Rückgabe: True, wenn alle Worker ohne Fehler fertig wurden."""
+def _run_pool(tasks, workers_for, prefix):
+    """-> (offene Aufgaben, Worker-Absturz?). Offen = gescheitert oder nie abgeholt."""
     by_srv = {}
     for srv, grp, s, e in tasks:
         by_srv.setdefault(srv["key"], (srv, queue.Queue()))[1].put((grp, s, e))
     plan = [(srv, q, max(1, min(workers_for(srv), q.qsize()))) for srv, q in by_srv.values()]
-    stop = threading.Event()
-    futures = []
+    failed, futures = [], []
     with ThreadPoolExecutor(sum(n for _, _, n in plan), thread_name_prefix=prefix) as ex:
         for srv, q, n in plan:
             log.info("%s: %d Aufgaben, %d Verbindungen", srv["name"], q.qsize(), n)
-            futures += [ex.submit(_worker, srv, q, stop) for _ in range(n)]
-    ok = True
+            futures += [ex.submit(_worker, srv, q, STOP, failed) for _ in range(n)]
+    crashed = False
     for f in futures:
         if f.exception():
-            ok = False
-            log.error("Worker abgebrochen: %r", f.exception())
-    return ok
+            crashed = True
+            log.error("Worker abgestürzt: %r", f.exception())
+    for srv, q, _n in plan:  # nie abgeholt (z. B. alle Worker eines Servers beendet)
+        while True:
+            try:
+                grp, s, e = q.get_nowait()
+            except queue.Empty:
+                break
+            failed.append((srv, grp, s, e))
+    return failed, crashed
+
+
+def _execute(tasks, workers_for, prefix):
+    """tasks: Liste (srv, grp, start, end). Ein Worker-Pool je Server, alle parallel; danach
+    ein zweiter Durchgang für Gescheitertes. Rückgabe: True, wenn am Ende nichts offen ist."""
+    failed, crashed = _run_pool(tasks, workers_for, prefix)
+    if failed and not STOP.is_set():
+        log.warning("%d Abschnitt(e) offen – zweiter Durchgang in %d s", len(failed), RETRY_PASS_PAUSE)
+        _pause(RETRY_PASS_PAUSE)
+        if not STOP.is_set():
+            failed, crashed2 = _run_pool(failed, workers_for, prefix + "2")
+            crashed = crashed or crashed2
+    for srv, grp, s, e in failed:
+        log.error("bleibt offen: %s %s %d-%d (Neustart setzt dort fort)", srv["name"], grp, s, e)
+    return not failed and not crashed
 
 
 def _chunks(srv, grp, lo, hi):
@@ -335,23 +421,25 @@ def _fmt_day(ts):
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "?"
 
 
-def _split_by_time(conns, conn, grp, p_start, p_upper, sec):
+def _split_by_time(conns, conn, grp, p_start, p_upper, sec, share=None):
     """Offenen Rest von [p_start, p_upper] (Primärnummern) nach ZEIT teilen, wie Atlas:
-    der ältere Teil (Anteil = Verbindungen des Zweitservers) läuft auf `sec`, umgerechnet
-    über das Posting-Datum; der neuere Teil bleibt primär. Rückgabe (primär_tasks,
-    sek_tasks, sek_lo) oder None, wenn sich ein Split nicht lohnt oder die Retention fehlt."""
+    der ältere Teil läuft auf `sec`, umgerechnet über das Posting-Datum; der neuere Teil
+    bleibt primär. Anteil des Zweitservers: `share` (0..1, z. B. 1.0 = alles Offene, wenn er
+    viel schneller ist), sonst nach Verbindungen. Rückgabe (primär_tasks, sek_tasks, sek_lo)
+    oder None, wenn sich ein Split nicht lohnt oder die Retention fehlt."""
     p = config.primary()
     rest = uncovered(done_intervals(conn, p, grp), p_start, p_upper)
     total = sum(b - a + 1 for a, b in rest)
-    if total < 2 * CHUNK:
+    if not rest or (share is None and total < 2 * CHUNK):
         return None
-    frac = sec["connections"] / (sec["connections"] + p["connections"])
-    target, acc, split_at = total * frac, 0, None
+    frac = share if share is not None else sec["connections"] / (sec["connections"] + p["connections"])
+    target, acc, split_at = total * min(max(frac, 0.0), 1.0), 0, rest[-1][1]
     for a, b in rest:
         if acc + (b - a + 1) >= target:
             split_at = a + int(target - acc)
             break
         acc += b - a + 1
+    split_at = min(split_at, p_upper)  # bei share=1.0 sonst eins hinter dem letzten Artikel
     pn, sn = conns[p["key"]], conns[sec["key"]]
     pn.group(grp)
     d0, d_split = _date_at(pn, p_start), _date_at(pn, split_at)
@@ -372,51 +460,93 @@ def _split_by_time(conns, conn, grp, p_start, p_upper, sec):
     return p_tasks, _chunks(sec, grp, s_lo, s_hi), s_lo
 
 
-def _plan(nntp_by_key, conn, groups, days, mapping, split=False):
-    """-> (tasks, floors). floors: [(srv_key, grp, lo)] für deep_floor (Nacht-Lauf setzt dort fort)."""
-    tasks, floors = [], []
+NET_ERRORS = (OSError, ConnectionError, zlib.error)  # Verbindungsabbrüche (nicht: NNTP-Antworten wie 411)
+
+
+def _reconnect(conns):
+    """Alle Planungs-Verbindungen neu aufbauen (gleiche Server). ServerUnavailable geht nach oben."""
+    by_key = {s["key"]: s for s in config.servers()}
+    for k in list(conns):
+        try:
+            conns[k].quit()
+        except Exception:
+            pass
+        conns[k] = connect_to(by_key[k])
+
+
+def _with_retries(what, conns, fn):
+    """fn() bei Verbindungsabbrüchen bis MAX_RETRIES-mal wiederholen – mit neuen Verbindungen und
+    wachsenden Pausen. -> Ergebnis von fn() oder ServerUnavailable (dann: diese Gruppe überspringen)."""
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            return fn()
+        except NET_ERRORS as e:
+            wait = NET_BACKOFF[min(attempt, len(NET_BACKOFF)) - 1]
+            log.error("Planung %s: Verbindungsfehler (Versuch %d/%d): %s – neu verbinden in %d s",
+                      what, attempt, MAX_RETRIES, e, wait)
+            if attempt == MAX_RETRIES or STOP.is_set():
+                break
+            _pause(wait)
+            _reconnect(conns)
+    raise ServerUnavailable(f"Planung {what}: nach {MAX_RETRIES} Versuchen aufgegeben")
+
+
+def _plan_group(nntp_by_key, conn, grp, days, srv, split, share, secondaries):
+    """-> (tasks, floor | None). Verbindungsfehler gehen nach oben (dort: Wiederholung)."""
+    nntp = nntp_by_key[srv["key"]]
+    upper = _primary_upper(conn, grp)
+    if upper is None:
+        log.warning("%s: noch nie gescannt – erst normal scannen", grp)
+        return [], None
+    try:
+        if not srv["primary"]:
+            upper = _on_other_server(nntp_by_key, srv, grp, upper)
+        _count, first, last = nntp.group(grp)
+    except NNTPError as e:
+        log.warning("%s: GROUP fehlgeschlagen (%s) – übersprungen", grp, e.line)
+        return [], None
+    start = article_at_days_ago(nntp, first, last, days)
+    if start is None or upper is None:
+        log.info("%s: in den letzten %d Tagen keine Artikel", grp, days)
+        return [], None
+    if start >= upper:
+        log.info("%s: letzte %d Tage schon abgedeckt (Fenster reicht bis Artikel %d)", grp, days, upper)
+        return [], None
+    d = _date_at(nntp, start)
+    log.info("%s @%s: Backfill %d..%d = %s Artikel (zurück bis %s)", grp, srv["name"], start, upper,
+             f"{upper - start + 1:,}", _fmt_day(d))
+    if split and srv["primary"] and secondaries:
+        try:
+            res = _split_by_time(nntp_by_key, conn, grp, start, upper, secondaries[0], share)
+        except NNTPError as e:  # Verbindungsabbrüche NICHT hier schlucken -> Wiederholung oben
+            log.warning("%s: zeitlicher Split fehlgeschlagen (%s) – bleibt primär", grp, e)
+            res = None
+        if res:
+            p_tasks, s_tasks, s_lo = res
+            return p_tasks + s_tasks, (secondaries[0]["key"], grp, s_lo)
+    return _chunks(srv, grp, start, upper), None
+
+
+def _plan(nntp_by_key, conn, groups, days, mapping, split=False, share=None):
+    """-> (tasks, floors, gescheiterte_gruppen). floors: [(srv_key, grp, lo)] für deep_floor."""
+    tasks, floors, failed = [], [], []
     bf_state("delete")
     secondaries = [s for s in config.servers() if not s["primary"] and s["key"] in nntp_by_key]
     for grp in groups:
-        srv = mapping[grp]
-        nntp = nntp_by_key[srv["key"]]
-        upper = _primary_upper(conn, grp)
-        if upper is None:
-            log.warning("%s: noch nie gescannt – erst normal scannen", grp)
-            continue
         try:
-            if not srv["primary"]:
-                upper = _on_other_server(nntp_by_key, srv, grp, upper)
-            _count, first, last = nntp.group(grp)
-        except NNTPError as e:
-            log.warning("%s: GROUP fehlgeschlagen (%s) – übersprungen", grp, e.line)
+            t, floor = _with_retries(grp, nntp_by_key, lambda: _plan_group(
+                nntp_by_key, conn, grp, days, mapping[grp], split, share, secondaries))
+        except ServerUnavailable as e:
+            log.error("%s – Gruppe wird in diesem Lauf übersprungen", e)
+            failed.append(grp)
             continue
-        start = article_at_days_ago(nntp, first, last, days)
-        if start is None or upper is None:
-            log.info("%s: in den letzten %d Tagen keine Artikel", grp, days)
-            continue
-        if start >= upper:
-            log.info("%s: letzte %d Tage schon abgedeckt (Fenster reicht bis Artikel %d)", grp, days, upper)
-            continue
-        d = _date_at(nntp, start)
-        log.info("%s @%s: Backfill %d..%d = %s Artikel (zurück bis %s)", grp, srv["name"], start, upper,
-                 f"{upper - start + 1:,}", _fmt_day(d))
-        if split and srv["primary"] and secondaries:
-            try:
-                res = _split_by_time(nntp_by_key, conn, grp, start, upper, secondaries[0])
-            except (NNTPError, OSError) as e:
-                log.warning("%s: zeitlicher Split fehlgeschlagen (%s) – bleibt primär", grp, e)
-                res = None
-            if res:
-                p_tasks, s_tasks, s_lo = res
-                tasks += p_tasks + s_tasks
-                floors.append((secondaries[0]["key"], grp, s_lo))
-                continue
-        tasks += _chunks(srv, grp, start, upper)
-    return tasks, floors
+        tasks += t
+        if floor:
+            floors.append(floor)
+    return tasks, floors, failed
 
 
-def run(days=28, groups=None, workers=None, reset=False, chunk=None, split=False):
+def run(days=28, groups=None, workers=None, reset=False, chunk=None, split=False, share=None):
     free = shutil.disk_usage(os.path.dirname(config.DB_PATH) or ".").free
     if free < 1e9:
         raise SystemExit(f"Zu wenig Speicher: {free / 1e9:.1f} GB frei – Abbruch")
@@ -425,6 +555,7 @@ def run(days=28, groups=None, workers=None, reset=False, chunk=None, split=False
     if chunk:
         global CHUNK
         CHUNK = chunk
+    STOP.clear()
     conn = db.connect()
     groups = groups or config.groups()
     primary = config.primary()
@@ -447,13 +578,15 @@ def run(days=28, groups=None, workers=None, reset=False, chunk=None, split=False
                     if s["primary"]:
                         raise
                     log.error("%s – Backfill läuft ohne diesen Server", e)
-            tasks, floors = _plan(conns, conn, groups, days, mapping, split=split)
+            tasks, floors, plan_failed = _plan(conns, conn, groups, days, mapping, split=split, share=share)
         finally:
             for n in conns.values():
                 n.quit()
         if not tasks:
             log.info("Nichts zu backfillen")
             conn.close()
+            if plan_failed:
+                raise ServerUnavailable(f"Planung gescheitert für: {', '.join(plan_failed)}")
             return
         with conn:
             for key, grp, lo in floors:
@@ -468,11 +601,19 @@ def run(days=28, groups=None, workers=None, reset=False, chunk=None, split=False
                  ", ".join(f"{n}: {t:,}" for n, t in per_srv.values()))
         bf_state("start", total=total, per_srv=per_srv)
         t0 = time.time()
-        run_id = db.run_start("backfill")
+        run_id = db.run_start("backfill", close_stale=True)  # unter der Sperre: Altes ist sicher tot
         ok = _execute(tasks, lambda s: (workers or s["connections"]) if s["primary"] else s["connections"], "bf")
-        db.run_end(run_id, ok, f"{total:,} Artikel, {len(per_srv)} Server")
+        if STOP.is_set():
+            db.run_end(run_id, False, "abgebrochen (Stopp-Signal) – Neustart setzt fort")
+            bf_state("delete")
+            raise SystemExit(143)
+        info = f"{total:,} Artikel, {len(per_srv)} Server"
+        if plan_failed:
+            info += f"; nicht geplant: {', '.join(plan_failed)}"
+        ok = ok and not plan_failed
+        db.run_end(run_id, ok, info)
         if not ok:
-            raise ServerUnavailable("Backfill: mindestens ein Worker abgebrochen – Neustart setzt fort")
+            raise ServerUnavailable("Backfill unvollständig (Abschnitte offen oder Gruppen nicht geplant) – Neustart setzt fort")
         n = conn.execute("SELECT COUNT(*), MIN(posted) FROM releases").fetchone()
         log.info("Backfill fertig in %.1f h – %d Releases, ältestes vom %s",
                  (time.time() - t0) / 3600, n[0],
@@ -493,7 +634,7 @@ def _floor(conn, srv, grp):
     return min(vals) if vals else None
 
 
-def deep_night_portion(portion=None):
+def deep_night_portion(portion=None, hold_lock=True):
     """Dynamic-Modus (à la Atlas): pro Nacht N Artikel tiefer zurückgehen.
 
     Jede Gruppe läuft auf ihrem Server (assign()), alle Server parallel. Erweitert das
@@ -511,7 +652,8 @@ def deep_night_portion(portion=None):
     pkey = config.primary()["key"]
     lock_path = os.path.join(os.path.dirname(config.DB_PATH) or ".", "nightly.lock")
     with open(lock_path, "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if hold_lock:  # aus dem Nacht-Lauf: der hält nightly.lock schon selbst
+            fcntl.flock(lock, fcntl.LOCK_EX)
         conns = {}
         for s in servers:
             try:
@@ -595,20 +737,24 @@ def deep_night_portion(portion=None):
 
 def main():
     config.setup_logging()
+    signal.signal(signal.SIGTERM, _on_sigterm)
     ap = argparse.ArgumentParser(description="Tiefer Backfill vor dem Scanfenster")
     ap.add_argument("--days", type=int, default=28, help="wie weit zurück (Tage)")
     ap.add_argument("--deep-portion", type=int, help="nur Nacht-Portion: N Artikel tiefer je Gruppe")
     ap.add_argument("--group", action="append", help="nur diese Gruppe(n)")
     ap.add_argument("--workers", type=int, help="parallele Verbindungen (primär)")
     ap.add_argument("--split", action="store_true",
-                    help="Gruppen ohne primären Fortschritt auf alle Server verteilen")
+                    help="jede Gruppe zeitlich zwischen Primär- und Zweitserver teilen")
+    ap.add_argument("--share", type=float,
+                    help="mit --split: Anteil des Zweitservers am Offenen (0..1, 1.0 = alles); "
+                         "Standard nach Verbindungen")
     ap.add_argument("--reset", action="store_true", help="Block-Marker löschen (kompletter Neustart)")
     a = ap.parse_args()
     try:
         if a.deep_portion:
             deep_night_portion(a.deep_portion)
         else:
-            run(days=a.days, groups=a.group, workers=a.workers, reset=a.reset, split=a.split)
+            run(days=a.days, groups=a.group, workers=a.workers, reset=a.reset, split=a.split, share=a.share)
     except ServerUnavailable as e:
         log.error("%s", e)
         raise SystemExit(1)

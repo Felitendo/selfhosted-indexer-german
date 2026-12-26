@@ -31,8 +31,9 @@ def article(grp, i):
             formatdate(T0 + i * 3600), f"<{g}-{i}@x>", 60_000_000)
 
 
-def make_provider(offset, min_i=0):
-    """min_i > 0: kürzere Retention – nur Artikel ab Index min_i vorhanden."""
+def make_provider(offset, min_i=0, flaky=None):
+    """min_i > 0: kürzere Retention – nur Artikel ab Index min_i vorhanden.
+    flaky(a, b) -> True: bei XOVER a-b die Verbindung kappen (wie "Connection reset by peer")."""
     class Provider(socketserver.StreamRequestHandler):
         def w(self, s):
             self.wfile.write(s.encode() + b"\r\n")
@@ -56,6 +57,8 @@ def make_provider(offset, min_i=0):
                     self.w("290 ok")
                 elif cmd in ("XOVER", "OVER"):
                     a, b = (int(v) for v in arg.split("-"))
+                    if flaky and flaky(a, b, grp):
+                        return  # Verbindung weg
                     body = ""
                     for num in range(max(a, offset + min_i), min(b, offset + N - 1) + 1):
                         s, f, d, m, by = article(grp, num - offset)
@@ -135,12 +138,15 @@ class MultiServer(unittest.TestCase):
         ), **kw)
         from indexer import config
         importlib.reload(config)
-        from indexer import db, scan, backfill, tmdb, api, status  # noqa
-        for m in (db, scan, backfill, tmdb, api, status):
+        from indexer import db, scan, backfill, tmdb, api, status, nightly  # noqa
+        for m in (db, scan, backfill, tmdb, api, status, nightly):  # nightly zuletzt (bindet die anderen)
             importlib.reload(m)
-        scan.time.sleep = lambda s: None  # Retry-Pausen im Test überspringen
+        nightly._sleep = lambda s: None
+        scan._retry_sleep = lambda s: None  # nur die Retry-Pausen des Scans – NICHT time.sleep global
+        backfill._pause = lambda s: None     # Backoff/Zweiter-Durchgang-Pause im Test überspringen
         self.config, self.db, self.scan, self.backfill, self.tmdb, self.api, self.status = \
             config, db, scan, backfill, tmdb, api, status
+        self.nightly = nightly
 
     def sql(self, q, *a):
         c = sqlite3.connect(self.db_path)
@@ -236,6 +242,44 @@ class MultiServer(unittest.TestCase):
         floors = dict(self.sql("SELECT grp, srv FROM deep_floor"))
         self.assertEqual(set(floors.values()), {p2key}, "Nacht-Lauf setzt auf dem Zweitserver unten fort")
 
+    def test_share_one_moves_all_open_work_to_secondary(self):
+        """Wie live: Primär hat einen Teil erledigt, dann 'alles Offene + weiter zurück' auf den Zweitserver."""
+        self.scan.run()
+        self.backfill.run(days=0.6, groups=["alt.binaries.g1"])  # primär erledigt die jüngsten ~14 h
+        p_before = {k for k, in self.sql("SELECT k FROM bf_done WHERE k NOT LIKE '%|%'")}
+        self.backfill.run(days=2, groups=["alt.binaries.g1"], split=True, share=1.0, chunk=8)
+        p_after = {k for k, in self.sql("SELECT k FROM bf_done WHERE k NOT LIKE '%|%'")}
+        self.assertLessEqual(len(p_after - p_before), 1, "höchstens ein Rand-Block noch primär")
+        sec = [k for k, in self.sql("SELECT k FROM bf_done WHERE k LIKE '%|%'")]
+        self.assertTrue(len(sec) >= 5, "der Rest lief auf dem Zweitserver")
+        self.assertEqual(self.ids("alt.binaries.g1"), list(range(N)), "lückenlos")
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM articles WHERE grp='alt.binaries.g1'")[0][0], N)
+
+    def test_stale_run_closed_and_sigterm_recorded(self):
+        self.scan.run()
+        c = sqlite3.connect(self.db_path)  # Lauf, der per docker stop beendet wurde (kein Ende eingetragen)
+        c.execute("INSERT INTO runs(job, started) VALUES('backfill', 1)"); c.commit(); c.close()
+        self.backfill.run(days=1, groups=["alt.binaries.g1"])
+        rows = self.sql("SELECT started, ok, info FROM runs ORDER BY id")
+        self.assertEqual(rows[0][1:], (0, "nicht sauber beendet (Prozess gestoppt)"), "verwaister Eintrag geschlossen")
+        self.assertEqual(rows[1][1], 1, "neuer Lauf ok")
+        # Stopp-Signal während des Laufs -> abgebrochen, Exit 143
+        orig = self.backfill._execute
+        def stopped(*a, **k):
+            self.backfill._on_sigterm(15, None)
+            return True
+        self.backfill._execute = stopped
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                self.backfill.run(days=2, groups=["alt.binaries.g2"])
+        finally:
+            self.backfill._execute = orig
+        self.assertEqual(cm.exception.code, 143)
+        last = self.sql("SELECT ok, info, finished IS NOT NULL FROM runs ORDER BY id DESC LIMIT 1")[0]
+        self.assertEqual((last[0], last[2]), (0, 1))
+        self.assertIn("abgebrochen", last[1])
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM runs WHERE finished IS NULL")[0][0], 0)
+
     def test_backfill_split_skipped_when_retention_too_short(self):
         self.env(NNTP2_PORT=str(self.p3.server_address[1]))  # nur Artikel 20..39
         self.scan.run()
@@ -244,6 +288,160 @@ class MultiServer(unittest.TestCase):
         self.assertTrue(keys and all(not "|" in k for k in keys), "alles primär")
         for g in GROUPS:
             self.assertEqual(self.ids(g), list(range(N)))
+
+    # ---------- Robustheit: Abbrüche, zweiter Durchgang, DB-Sperren ----------
+    def _flaky_env(self, fail_times, num=1005):
+        """Primärserver, der die Verbindung bei XOVER über Artikel `num` `fail_times`-mal kappt."""
+        calls = {"n": 0}
+        def flaky(a, b, _grp=None):
+            # nur Block-Anfragen der Worker (XOVER_BLOCK=4), nicht die Datumssuche der Planung
+            if b - a + 1 <= 4 and a <= num <= b and calls["n"] < fail_times:
+                calls["n"] += 1
+                return True
+            return False
+        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), make_provider(1000, flaky=flaky))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.env(NNTP_PORT=str(srv.server_address[1]), SCAN_CONNECTIONS="1")
+        self.scan.run()  # Live-Fenster 30..39, berührt 1005 nicht
+        return calls
+
+    def test_flaky_connection_recovers(self):
+        calls = self._flaky_env(2)
+        self.backfill.run(days=2, groups=["alt.binaries.g1"], chunk=8)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(self.ids("alt.binaries.g1"), list(range(N)), "nach 2 Abbrüchen trotzdem vollständig")
+        self.assertEqual(self.sql("SELECT ok FROM runs ORDER BY id DESC LIMIT 1")[0][0], 1)
+
+    def test_failed_section_retried_in_second_pass_worker_continues(self):
+        calls = self._flaky_env(3)  # 3 Abbrüche = alle Versuche des ersten Durchgangs für diesen Abschnitt
+        self.backfill.run(days=2, groups=["alt.binaries.g1"], chunk=8)  # EIN Worker (SCAN_CONNECTIONS=1)
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(self.ids("alt.binaries.g1"), list(range(N)), "zweiter Durchgang holt den Abschnitt nach")
+
+    def test_persistent_failure_rest_done_run_marked_failed(self):
+        self._flaky_env(999)
+        with self.assertRaises(self.scan.ServerUnavailable):
+            self.backfill.run(days=2, groups=["alt.binaries.g1"], chunk=8)
+        got = self.ids("alt.binaries.g1")
+        self.assertNotIn(5, got, "der kaputte Abschnitt fehlt")
+        self.assertTrue(set(range(10, N)) <= set(got), "der EINE Worker hat alle anderen Abschnitte erledigt")
+        self.assertEqual(self.sql("SELECT ok FROM runs ORDER BY id DESC LIMIT 1")[0][0], 0)
+
+    def test_db_lock_does_not_use_network_attempts(self):
+        self.env(SCAN_CONNECTIONS="1")
+        self.scan.run()
+        orig = self.scan.Scanner.process
+        state = {"n": 0}
+        def locked_5_times(this, grp, rows):
+            if state["n"] < 5:
+                state["n"] += 1
+                raise sqlite3.OperationalError("database is locked")
+            return orig(this, grp, rows)
+        self.scan.Scanner.process = locked_5_times
+        try:
+            self.backfill.run(days=2, groups=["alt.binaries.g1"])
+        finally:
+            self.scan.Scanner.process = orig
+        self.assertEqual(state["n"], 5)
+        self.assertEqual(self.ids("alt.binaries.g1"), list(range(N)), "5 Sperren > 3 Netzwerkversuche, trotzdem ok")
+
+    # ---------- Robustheit: Planung ----------
+    def _armed_provider(self, drop):
+        """Primärserver; drop(grp, n) -> True kappt die n-te XOVER-Anfrage, sobald `armed`."""
+        st = {"armed": False, "n": 0, "dropped": 0}
+        def flaky(a, b, grp):
+            if not st["armed"]:
+                return False
+            st["n"] += 1
+            if drop(grp, st["n"]):
+                st["dropped"] += 1
+                return True
+            return False
+        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), make_provider(1000, flaky=flaky))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.env(NNTP_PORT=str(srv.server_address[1]), SCAN_CONNECTIONS="1")
+        self.scan.run()
+        st["armed"] = True
+        return st
+
+    def test_planning_recovers_from_connection_drop(self):
+        st = self._armed_provider(lambda grp, n: n <= 2)  # die ersten 2 Anfragen = Datumssuche der Planung
+        self.backfill.run(days=2, groups=["alt.binaries.g1"], chunk=8)
+        self.assertEqual(st["dropped"], 2)
+        self.assertEqual(self.ids("alt.binaries.g1"), list(range(N)), "Planung wiederholt, Lauf vollständig")
+        self.assertEqual(self.sql("SELECT ok FROM runs ORDER BY id DESC LIMIT 1")[0][0], 1)
+
+    def test_planning_failure_skips_only_that_group(self):
+        self._armed_provider(lambda grp, n: grp == "alt.binaries.g1")  # g1 dauerhaft kaputt
+        with self.assertRaises(self.scan.ServerUnavailable):
+            self.backfill.run(days=2, groups=["alt.binaries.g1", "alt.binaries.g2"], chunk=8)
+        self.assertEqual(self.ids("alt.binaries.g2"), list(range(N)), "g2 trotzdem komplett")
+        self.assertNotIn(5, self.ids("alt.binaries.g1"))
+        ok, info = self.sql("SELECT ok, info FROM runs WHERE job='backfill' ORDER BY id DESC LIMIT 1")[0]
+        self.assertEqual(ok, 0)
+        self.assertIn("nicht geplant: alt.binaries.g1", info)
+
+    # ---------- Nacht-Lauf neben einem Backfill ----------
+    def _hold(self, name):
+        f = open(os.path.join(self.tmp, name), "w")
+        import fcntl
+        fcntl.flock(f, fcntl.LOCK_EX)
+        self.addCleanup(f.close)
+        return f
+
+    def test_nightly_scans_while_backfill_holds_lock(self):
+        self.env(NIGHTLY_WAIT_HOURS="0")
+        heavy_calls = []
+        self.nightly._heavy_steps = lambda: heavy_calls.append(1) or (0, "x")
+        self._hold("nightly.lock")  # „Backfill läuft“
+        self.assertEqual(self.nightly.run(), 0)
+        self.assertEqual(len(self.sql("SELECT grp FROM state")), len(GROUPS), "neue Releases trotzdem gescannt")
+        self.assertEqual(heavy_calls, [], "Prune/Deobfuskation/Tiefe nicht neben dem Backfill")
+        ok, info = self.sql("SELECT ok, info FROM runs WHERE job='nightly'")[0]
+        self.assertEqual(ok, 1)
+        self.assertIn("Rest übersprungen", info)
+
+    def test_nightly_waits_for_backfill_then_runs_rest(self):
+        self.env(NIGHTLY_WAIT_HOURS="1")
+        heavy_calls = []
+        self.nightly._heavy_steps = lambda: heavy_calls.append(1) or (0, "Rest ok")
+        lock = self._hold("nightly.lock")
+        self.nightly._sleep = lambda s: lock.close()  # Backfill endet während der Wartezeit
+        self.assertEqual(self.nightly.run(), 0)
+        self.assertEqual(heavy_calls, [1])
+        self.assertIn("auf Backfill gewartet", self.sql("SELECT info FROM runs WHERE job='nightly'")[0][0])
+
+    def test_runs_of_other_kind_not_closed(self):
+        self.scan.run()
+        c = sqlite3.connect(self.db_path)  # Nacht-Lauf, der GERADE parallel scannt
+        c.execute("INSERT INTO runs(job, started) VALUES('nightly', 1)"); c.commit(); c.close()
+        self.backfill.run(days=1, groups=["alt.binaries.g1"])
+        self.assertEqual(self.sql("SELECT finished FROM runs WHERE job='nightly'")[0][0], None,
+                         "Backfill schließt keinen laufenden Nacht-Lauf")
+
+    def test_second_nightly_skipped(self):
+        self._hold("scan.lock")
+        self.assertEqual(self.nightly.run(), 1)
+        self.assertIn("anderer Nacht-Lauf", self.sql("SELECT info FROM runs WHERE job='nightly'")[0][0])
+
+    def test_scan_retries_db_lock(self):
+        self.env(SCAN_CONNECTIONS="1")
+        orig = self.scan.Scanner.process
+        state = {"n": 0}
+        def locked_3_times(this, grp, rows):
+            if state["n"] < 3:
+                state["n"] += 1
+                raise sqlite3.OperationalError("database is locked")
+            return orig(this, grp, rows)
+        self.scan.Scanner.process = locked_3_times
+        try:
+            self.scan.run()
+        finally:
+            self.scan.Scanner.process = orig
+        self.assertEqual(state["n"], 3)
+        self.assertEqual(len(self.sql("SELECT grp FROM state")), len(GROUPS), "alle Gruppen trotz Sperren gescannt")
 
     # ---------- 3. abgebrochene Portion wird nachgeholt ----------
     def test_unfinished_portion_is_retried(self):

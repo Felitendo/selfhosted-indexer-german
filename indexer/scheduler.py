@@ -4,10 +4,11 @@ python -m indexer.scheduler
 """
 import datetime as dt
 import logging
+import threading
 import time
 from zoneinfo import ZoneInfo
 
-from . import config, nightly
+from . import config, jobs, nightly
 
 log = logging.getLogger("scheduler")
 
@@ -23,6 +24,8 @@ def next_run(now):
 def main():
     config.setup_logging()
     tz = ZoneInfo(config.TZ)
+    # Aufträge aus dem Dashboard (Backfill erweitern) parallel zur Nightly-Uhr abarbeiten
+    threading.Thread(target=jobs.loop, name="jobs", daemon=True).start()
     if config.RUN_ON_START:
         nightly.run()
     while True:

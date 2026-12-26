@@ -1,96 +1,72 @@
 # Deutsch-Indexer
 
-Selfhosted Newznab-Indexer für deutschsprachige Usenet-Releases. Nur Python-stdlib (`ssl`, `socket`, `sqlite3`, `http.server`).
+Selbst gehosteter Newznab-Indexer für deutschsprachige Usenet-Releases. Nur Python-Standardbibliothek (`ssl`, `socket`, `sqlite3`, `http.server`, `zlib`), SQLite mit WAL, Betrieb als Docker-Stack.
 
 ```
-NNTP ──GROUP/XOVER──▶ scan.py ──▶ SQLite ◀── api.py (Newznab) ◀── Sonarr/Radarr/AIOStreams
-                       prune.py ──HEAD──▶ 430 = Retention abgelaufen → löschen
+NNTP-Provider A/B ──XOVER/HEAD/STAT/BODY──▶ scan · backfill · deobfuskate · prune · avail
+                                               │
+                                               ▼
+                                            SQLite (FTS5)
+                                               │
+          api (Newznab)  ◀────────────────────┤──────▶ status (Dashboard + Backfill-Steuerung)
+          proxy (eigene DB + Bezahl-Indexer) ◀─┘
+                 ▲
+     Sonarr / Radarr / Prowlarr / AIOStreams
 ```
 
-## Aufbau
+## Funktionen
 
-| Datei | Zweck |
-|---|---|
-| `indexer/nntp.py` | NNTP-Client: TLS, AUTHINFO (281), GROUP, XOVER/OVER, HEAD/STAT |
-| `indexer/normalize.py` | Subject → Titel (Part-Marker, yEnc, Quotes, Thunder-News-Prefixe, Größen), Deutsch-Regex, Junk-Filter, Kategorie, SxxEyy |
-| `indexer/scan.py` | Inkrementeller Scan, Blöcke à `XOVER_BLOCK`, State pro Gruppe, Commit pro Block |
-| `indexer/prune.py` | HEAD auf `first_msgid` aller Releases > 24 h, 430 → Release + Artikel löschen |
-| `indexer/nightly.py` | Scan + Prune, mit Lock gegen Doppelläufe |
-| `indexer/api.py` | Newznab: `t=caps`, `search`, `movie`, `tvsearch`, `get`/`getnzb` |
-| `indexer/scheduler.py` | Optionaler Scheduler-Container statt systemd |
-| `deploy/systemd/` | `deutsch-indexer-api.service`, `nightly.service`, `deutsch-indexer-scan.timer` |
+- **Scan und Backfill über mehrere Provider:** Artikelnummern sind je Provider verschieden, deshalb hat jeder Server eigenen Fortschritt. Der Backfill teilt Gruppen zeitlich zwischen den Servern auf (`--split`, `--share`), Übergänge laufen über das Posting-Datum. Abbrüche werden wiederholt, gescheiterte Abschnitte bekommen einen zweiten Durchgang.
+- **Deutsch-Filter** mit Wortgrenzen, Kategorien Filme 2000 und TV 5000 (SD/HD/UHD), Folgen `S01E02`, Mehrfachfolgen und Folgen ohne Staffel (`E03`).
+- **Suche** über FTS5 mit Trigram (Teilwort-Suche), ID-Suche (`imdbid`/`tvdbid`/`tmdbid`) und Übersetzung von Freitext über TMDB: Ein englischer Titel findet auch das deutsche Release.
+- **Qualität:** Bruchstücke werden ausgeblendet (Vollständigkeit, Mindestgröße). Prune entfernt Releases, die bei allen Providern weg sind, und eine Verfügbarkeitsprüfung per `STAT`-Stichproben blendet Releases aus, die durch Takedowns kaputt sind.
+- **Aggregator-Proxy:** fasst mehrere Newznab-Indexer und die eigene DB zusammen, mit Sprach-Rangfolge, Duplikaten nur einmal (eigene vollständige Releases bevorzugt) und Cap je Titel und Auflösung. Upstream-Keys bleiben intern.
+- **Dashboard:** Fortschritt je Server, Gruppen, Läufe und ein Formular „Backfill erweitern“ (mit API-Key, ohne Docker-Zugriff).
 
-## Installation über Portainer
+## Dienste (`portainer-stack.yml`)
 
-1. Image auf dem Host bauen: Portainer → Images → Build a new image → Upload (Tarball aus `Dockerfile`, `indexer/`, `groups.txt`), Name `deutsch-indexer:latest`.
-2. Stacks → Add stack → Inhalt von `portainer-stack.yml`, Environment variables: `NNTP_HOST`, `NNTP_USER`, `NNTP_PASS`, `API_PORT`, `API_KEY`, `GROUPS` (kommagetrennt), optional `RUN_ON_START=1` für sofortigen Scan.
-3. Der `scheduler`-Container startet den Nightly täglich um 03:00 Europe/Berlin. Daten liegen im Volume `deutsch-indexer_indexer-data`.
-4. Gruppen prüfen: Container `deutsch-indexer-scheduler-1` → Console (`/bin/sh`) → `python -m indexer.groups`.
-5. Nach Code-Änderungen: Image neu bauen und den Stack mit „Update the stack“ neu starten. Watchtower ist per Label ausgeschlossen.
+| Dienst | Befehl | Zweck |
+|---|---|---|
+| `api` | `python -m indexer.api` | Newznab-API (`t=caps`, `search`, `tvsearch`, `movie`, `get`) |
+| `proxy` | `python -m indexer.proxy` | Aggregator über eigene DB + `PROXY_UPSTREAMS` |
+| `status` | `python -m indexer.status` | Dashboard, Backfill-Aufträge |
+| `scheduler` | `python -m indexer.scheduler` | Nacht-Lauf (`NIGHTLY_AT`) und Dashboard-Aufträge |
 
-## Installation (Server mit Docker + systemd)
+Der Nacht-Lauf macht Scan → Deobfuskation → Tiefen-Portion → Prune → Verfügbarkeit. Läuft gerade ein Backfill, scannt er trotzdem die neuen Releases und holt den Rest nach, sobald der Backfill fertig ist.
 
-```bash
-sudo mkdir -p /opt/deutsch-indexer && sudo chown $USER /opt/deutsch-indexer
-# Projekt nach /opt/deutsch-indexer kopieren, dann:
-cd /opt/deutsch-indexer
-cp .env.example .env        # NNTP_HOST/PORT/USER/PASS, API_PORT, API_KEY eintragen
-nano groups.txt             # gewünschte Newsgroups
-mkdir -p data && chown 1000:1000 data   # bzw. PUID/PGID aus .env
-docker compose build
+## Installation
 
-# Erstscan (kann je nach BACKFILL_ARTICLES lange dauern):
-docker compose run --rm nightly
+1. Image bauen: `docker build -t deutsch-indexer:latest .`
+2. Stack starten, zum Beispiel in Portainer mit dem Inhalt von `portainer-stack.yml` oder per `docker compose -f portainer-stack.yml up -d`. Die Umgebungsvariablen sind unten aufgeführt.
+3. Gruppen prüfen: `docker exec <scheduler> python -m indexer.groups`
+4. Ersten Backfill im Dashboard über „Backfill erweitern“ starten, oder per Befehl: `python -m indexer.backfill --days 28 --split --share 1.0 --group …`
 
-# systemd
-sudo cp deploy/systemd/* /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now deutsch-indexer-api.service
-sudo systemctl enable --now deutsch-indexer-scan.timer
-systemctl list-timers deutsch-indexer-scan.timer
-journalctl -u nightly -f
-```
+Wichtig bei Portainer: Variablen kommen nur in den Container, wenn die Stack-Datei sie in `x-env` bzw. beim Dienst ausdrücklich durchreicht.
 
-Ohne systemd geht's auch rein mit Docker: `docker compose up -d api` und
-`docker compose --profile scheduler up -d scheduler` (täglich `NIGHTLY_AT` in `TZ`).
-Nimm **entweder** den Timer **oder** den Scheduler, nicht beides. Der Lock in `nightly.py` verhindert aber ohnehin parallele Läufe.
-
-Einzelne Schritte manuell:
-```bash
-docker compose run --rm nightly python -m indexer.scan --group alt.binaries.tv.german
-docker compose run --rm nightly python -m indexer.scan --group alt.binaries.movies --backfill 2000000
-docker compose run --rm nightly python -m indexer.prune
-```
-
-## API
+## Konfiguration (Auszug)
 
 ```
-http://SERVER:API_PORT/api?t=caps
-http://SERVER:API_PORT/api?t=search&q=titel+2023&apikey=KEY
-http://SERVER:API_PORT/api?t=tvsearch&q=serie&season=1&ep=2&apikey=KEY
-http://SERVER:API_PORT/api?t=get&id=123&apikey=KEY      (auch t=getnzb)
+NNTP_HOST / NNTP_PORT / NNTP_USER / NNTP_PASS / NNTP_SSL      Primärserver
+NNTP2_HOST / … / NNTP2_CONNECTIONS                            Zweitserver (optional)
+SCAN_CONNECTIONS(6)  XOVER_BLOCK(10000)  BACKFILL_PER_NIGHT    Scan/Backfill
+GROUPS (kommagetrennt, a.b. = alt.binaries.)                   sonst groups.txt
+API_KEY / API_PORT / STATUS_PORT / PROXY_PORT / PUBLIC_URL     Dienste
+MIN_COMPLETE_PCT(90)  MIN_SIZE_MB(50)                          Sichtbarkeit
+TMDB_API_KEY  TMDB_ALT_COUNTRIES(DE,AT,CH,US,GB)               ID-Suche und Übersetzung
+PROXY_UPSTREAMS = name|https://basis-url|key;…                 nur im proxy-Dienst
+AVAIL_SAMPLES(5)  AVAIL_HIDE_MISSING(2)  AVAIL_RECHECK_DAYS(3)  Verfügbarkeitsprüfung
+NIGHTLY_AT(03:00)  TZ(Europe/Berlin)
 ```
-Weitere Parameter: `cat` (z. B. `2000,5040`), `limit` (max. 100), `offset`, `maxage` (Tage). Leere Query liefert die neuesten 100.
-Suche: Query-Tokens werden kompaktiert (Kleinbuchstaben, Umlaute → ae/oe/ue, nur a-z0-9), und jedes Token muss im kompaktierten Titel vorkommen.
 
 ## In Sonarr / Radarr / Prowlarr / AIOStreams
 
-Settings → Indexers → **Newznab** → Custom:
-- URL: `http://SERVER:API_PORT` (Sonarr/Radarr in Docker auf demselben Host: Container-Netz bzw. `http://host.docker.internal:API_PORT` / Host-IP)
-- API Path: `/api`
-- API Key: Wert aus `.env` (bei leerem `API_KEY` irgendetwas eintragen)
-- Kategorien: Radarr `2000,2030,2040,2045`, Sonarr `5000,5030,5040,5045`
-
-## Hinweise
-
-- **Erstscan:** `BACKFILL_ARTICLES` begrenzt, wie weit pro Gruppe zurückgegangen wird. `alt.binaries.movies` u. ä. haben Milliarden Artikel, ein Komplett-Backfill dauert Tage und belegt viel DB-Platz. Danach läuft der Scan nur noch ab `state.last_article`.
-- **Abbruchsicher:** Der State wird nach jedem XOVER-Block committed. Ein abgebrochener Lauf setzt beim nächsten Start genau dort fort.
-- **Prune:** Prüft jede Nacht jedes Release älter als 24 h sequenziell (≈ 10–30 ms pro HEAD). Bei sehr vielen Releases ist `PRUNE_COMMAND=STAT` billiger und hat dieselbe 430-Semantik.
-- **Deutsch-Filter** greift auf Titel und Dateinamen (nicht auf Sponsor-Prefixe), mit Wortgrenzen, die `.`, `-`, `_` und Leerzeichen als Trenner behandeln: `German_DL` ✓, `Germanicus` ✗.
-- Releases werden über `kompakter Titel + Poster` zusammengefasst. Vollständig obfuskierte Posts (Hash-Subjects) ohne deutschen Marker fallen raus.
+Newznab, URL `http://SERVER:PORT`, API-Pfad `/api`, API-Key wie `API_KEY`. Kategorien: Filme `2000,2030,2040,2045`, TV `5000,5030,5040,5045`. Für den Aggregator den Proxy-Port verwenden.
 
 ## Tests
 
 ```bash
-python3 -m unittest tests.test_e2e -v   # Fake-NNTP-Server, Scan → API → NZB → Prune
+python3 -m unittest tests.test_e2e tests.test_normalize tests.test_deobfuskate tests.test_fts \
+  tests.test_multiserver tests.test_proxy tests.test_jobs tests.test_features
 ```
+
+Alles läuft offline mit Fake-NNTP-Servern (verschiedene Artikelnummern je Provider, kürzere Retention, Verbindungsabbrüche), Fake-Upstreams und Fake-TMDB.

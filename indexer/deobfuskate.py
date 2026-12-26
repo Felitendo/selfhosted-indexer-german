@@ -206,14 +206,14 @@ def run(limit=None, group=None):
                 continue
             if new_title:
                 if normalize.is_german(new_title):
-                    season, episode = normalize.season_episode(new_title)
-                    cat = normalize.category(new_title, season)
+                    season, episode, episode_end = normalize.episode_info(new_title)
+                    cat = normalize.category(new_title, season, episode)
                     with conn:
                         conn.execute(
                             "UPDATE releases SET title=?, title_compact=?, title_words=?,"
-                            " category=?, season=?, episode=? WHERE id=?",
+                            " category=?, season=?, episode=?, episode_end=?, parse_v=? WHERE id=?",
                             (new_title, normalize.compact(new_title), normalize.title_words(new_title),
-                             cat, season, episode, rid))
+                             cat, season, episode, episode_end, db.PARSE_V, rid))
                     renamed += 1
                     log.info("Release %d -> %s", rid, new_title)
                 else:

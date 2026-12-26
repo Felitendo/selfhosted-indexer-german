@@ -168,7 +168,8 @@ def _own(params):
         if r["episode"] is not None:
             attrs.append(("episode", f"E{r['episode']:02d}"))
         out.append({"title": r["title"], "uid": str(r["id"]), "size": r["size"], "pub": r["posted"] or 0,
-                    "attrs": attrs, "category": normalize.CATEGORY_NAMES.get(cat, "Other")})
+                    "attrs": attrs, "category": normalize.CATEGORY_NAMES.get(cat, "Other"),
+                    "complete": r["complete"]})
     return out
 
 
@@ -204,12 +205,19 @@ def gather(params):
 def select(items, limit):
     """Filter -> Dedup -> Rang -> Cap."""
     keep = [i for i in items if i["lang"] in ("de", "multi") or (i["lang"] == "unknown" and config.PROXY_KEEP_UNKNOWN)]
-    seen, uniq = set(), []
-    for i in keep:  # Reihenfolge = Priorität der Quelle
+    # Duplikate (gleicher Release-Name = dieselben Usenet-Posts): Reihenfolge der Quellen = Priorität.
+    # Ausnahme: das eigene Release gewinnt, wenn es vollständig genug ist (PROXY_PREFER_SELF) –
+    # dann zählt der Abruf nicht gegen die Tageslimits der Bezahl-Indexer.
+    best, order = {}, []
+    for i in keep:
         k = normalize.compact(i["title"])
-        if k not in seen:
-            seen.add(k)
-            uniq.append(i)
+        if k not in best:
+            best[k] = i
+            order.append(k)
+        elif (i["src"] == "self" and best[k]["src"] != "self" and config.PROXY_PREFER_SELF
+              and (i.get("complete") or 0) >= config.PROXY_SELF_MIN_COMPLETE):
+            best[k] = i
+    uniq = [best[k] for k in order]
     uniq.sort(key=lambda i: (RANK[i["lang"]], -i["pub"]))
     per, out = {}, []
     for i in uniq:
@@ -371,7 +379,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     config.setup_logging()
-    db.connect().close()  # Schema/Migration (eigene DB als Quelle)
+    c = db.connect()  # Schema/Migration einmal beim Start (eigene DB als Quelle)
+    db.reparse(c)
+    c.close()
     ups = upstreams()
     log.info("Proxy: %d Upstreams (%s)%s", len(ups), ", ".join(u["name"] for u in ups) or "–",
              " + eigene DB" if config.PROXY_SELF else "")

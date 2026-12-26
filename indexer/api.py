@@ -28,7 +28,7 @@ def xa(s):
 
 def get_db():
     if not hasattr(_local, "db"):
-        _local.db = db.connect()
+        _local.db = db.connect(migrate=False)  # Anfrage: nie schreiben/migrieren (Sperren!)
     return _local.db
 
 
@@ -106,6 +106,7 @@ def _text_clause(q, use_fts):
 
 
 ID_PARAMS = ("imdbid", "tmdbid", "tvdbid")
+YEAR_TAIL = re.compile(r"[\s._-](?:19|20)\d{2}$")
 
 
 def search(params, tv=False, movie=False):
@@ -126,6 +127,15 @@ def search(params, tv=False, movie=False):
             log.info("ID-Suche ohne Titel nicht auflösbar (%s) – keine Treffer",
                      ",".join(k for k in ID_PARAMS if params.get(k)))
             return [], 0, offset
+    elif q and (tv or movie or YEAR_TAIL.search(q)):
+        # nur Freitext (z. B. AIOStreams "revenge 2026"): englischen/Originaltitel über TMDB in
+        # den deutschen Titel übersetzen; t=search nur mit Jahr am Ende -> als Film
+        kind = "tv" if tv else "movie"
+        seen = {normalize.compact(a) for a in alts}
+        for t in tmdb.query_titles(conn, kind, q):
+            if normalize.compact(t) not in seen:
+                seen.add(normalize.compact(t))
+                alts.append(t)
     use_fts = db.has_fts(conn)
     clauses = []
     for a in alts:
@@ -138,11 +148,16 @@ def search(params, tv=False, movie=False):
     if tv:
         season, ep = _int(params.get("season")), _int(params.get("ep"))
         if season is not None:
-            where.append("season=?")
+            if ep is not None and clauses:
+                # Titel ist bekannt: auch Folgen ohne Staffelangabe (Doku-Reihen "Titel.E03") zählen
+                where.append("(season=? OR season IS NULL)")
+            else:
+                where.append("season=?")
             args.append(season)
         if ep is not None:
-            where.append("episode=?")
-            args.append(ep)
+            # Mehrfachfolgen (S01E01-E03) decken alle Folgen im Bereich ab
+            where.append("episode <= ? AND COALESCE(episode_end, episode) >= ?")
+            args += [ep, ep]
         if season is None and ep is None and not alts:
             where.append("category BETWEEN 5000 AND 5999")
     cats = [c for c in (_int(c) for c in params.get("cat", "").split(",")) if c]
@@ -307,7 +322,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     config.setup_logging()
-    db.connect().close()  # Schema anlegen
+    c = db.connect()  # Schema/Migration einmal beim Start
+    db.reparse(c)
+    c.close()
     srv = ThreadingHTTPServer((config.API_HOST, config.LISTEN_PORT), Handler)
     srv.daemon_threads = True
     log.info("Newznab-API auf %s:%d", config.API_HOST, config.LISTEN_PORT)

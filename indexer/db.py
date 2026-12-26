@@ -111,6 +111,18 @@ CREATE TABLE IF NOT EXISTS runs (
     info     TEXT
 );
 
+-- Aufträge aus dem Dashboard (z. B. Backfill erweitern), ausgeführt vom Scheduler
+CREATE TABLE IF NOT EXISTS jobs (
+    id        INTEGER PRIMARY KEY,
+    kind      TEXT NOT NULL,               -- 'backfill'
+    params    TEXT NOT NULL,               -- JSON (geprüft)
+    requested INTEGER NOT NULL,
+    started   INTEGER,
+    finished  INTEGER,
+    status    TEXT NOT NULL,               -- wartet | läuft | abbrechen | fertig | fehler | abgebrochen
+    info      TEXT
+);
+
 -- TMDB-Antworten (ID -> Titel), damit nicht jede Suche TMDB fragt
 CREATE TABLE IF NOT EXISTS tmdb_cache (
     k       TEXT PRIMARY KEY,              -- z. B. "imdb:tt0111161"
@@ -130,8 +142,9 @@ CREATE TABLE IF NOT EXISTS bf_state (
 """
 
 
-def connect(path=None, autocommit=False):
-    """autocommit=True: Transaktionen explizit steuern (BEGIN IMMEDIATE) – für parallele Schreiber."""
+def connect(path=None, autocommit=False, migrate=True):
+    """autocommit=True: Transaktionen explizit steuern (BEGIN IMMEDIATE) – für parallele Schreiber.
+    migrate=False: nur verbinden (für Anfragen der API) – Schema/Migration macht der Start."""
     path = path or config.DB_PATH
     d = os.path.dirname(path)
     if d:
@@ -143,8 +156,9 @@ def connect(path=None, autocommit=False):
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=60000")
-    conn.executescript(SCHEMA)
-    _migrate(conn)
+    if migrate:
+        conn.executescript(SCHEMA)
+        _migrate(conn)
     return conn
 
 
@@ -155,6 +169,11 @@ def _migrate(conn):
         ("parts_expected", "INTEGER NOT NULL DEFAULT 0"),  # Summe der (x/N) je Datei
         ("complete", "REAL NOT NULL DEFAULT 0"),           # 0..1
         ("title_words", "TEXT NOT NULL DEFAULT ''"),       # |der|film|2023|... für Wortgrenzen-Suche
+        ("episode_end", "INTEGER"),                         # Mehrfachfolgen S01E01-E03 -> 3
+        ("parse_v", "INTEGER NOT NULL DEFAULT 0"),          # Version der Titel-Auswertung (Nachparsen)
+        ("avail_checked", "INTEGER"),                       # letzte Verfügbarkeitsprüfung (Stichproben)
+        ("avail_samples", "INTEGER"),
+        ("avail_missing", "INTEGER"),                       # Stichproben, die auf ALLEN Servern fehlen
     ):
         if name not in cols:
             try:
@@ -166,20 +185,72 @@ def _migrate(conn):
     _ensure_fts(conn)
 
 
+PARSE_V = 2  # 2 = Folgen ohne Staffel (E03), Mehrfachfolgen, TV-Kategorie dafür
+
+
+def reparse(conn):
+    """Staffel/Folge/Kategorie für Releases mit älterer Auswertung neu bestimmen – idempotent.
+    Erfasst auch Releases, die Prozesse mit älterem Code (z. B. ein laufender Backfill) anlegen.
+    Bewusst NICHT in connect(): sonst schreibt jede API-Anfrage und wartet auf Schreibsperren.
+    Aufgerufen beim Start von API/Proxy und im Nacht-Lauf."""
+    from . import normalize
+    rows = conn.execute("SELECT id, title FROM releases WHERE title != '' AND parse_v < ?", (PARSE_V,)).fetchall()
+    if not rows:
+        return 0
+    own = not conn.in_transaction
+    try:
+        if own:
+            conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as e:  # z. B. schreibgeschützt eingebunden: dann eben nicht
+        log.debug("reparse übersprungen: %s", e)
+        return 0
+    try:
+        for rid, title in rows:
+            season, ep, end = normalize.episode_info(title)
+            conn.execute("UPDATE releases SET season=?, episode=?, episode_end=?, category=?, parse_v=? WHERE id=?",
+                         (season, ep, end, normalize.category(title, season, ep), PARSE_V, rid))
+        if own:
+            conn.execute("COMMIT")
+    except sqlite3.OperationalError as e:
+        if own:
+            conn.execute("ROLLBACK")
+        if "readonly" in str(e):
+            log.debug("reparse übersprungen: %s", e)
+            return 0
+        raise
+    except BaseException:
+        if own:
+            conn.execute("ROLLBACK")
+        raise
+    log.info("Titel-Auswertung für %d Releases aktualisiert", len(rows))
+    return len(rows)
+
+
 # Was die API ausliefert – EINE Definition für API und Dashboard (Bruchstücke und
 # unbenannte Pseudos ausblenden; size=0 = Größe unbekannt, zählt als ok)
-VISIBLE_SQL = "complete >= ? AND (size >= ? OR size = 0) AND title != ''"
+# avail_missing: Stichproben der Verfügbarkeitsprüfung, die auf allen Servern fehlen (NULL = ungeprüft)
+VISIBLE_SQL = ("complete >= ? AND (size >= ? OR size = 0) AND title != '' "
+               "AND (avail_missing IS NULL OR avail_missing < ?)")
 
 
 def visible_args():
-    return [config.MIN_COMPLETE, config.MIN_SIZE_MB * 1_000_000]
+    return [config.MIN_COMPLETE, config.MIN_SIZE_MB * 1_000_000, config.AVAIL_HIDE_MISSING]
 
 
-def run_start(job):
-    """Lauf protokollieren (Dashboard). -> id"""
+def run_start(job, close_stale=False):
+    """Lauf protokollieren (Dashboard). -> id
+
+    close_stale=True NUR aufrufen, wenn der Aufrufer die Sperre seiner Art hält
+    (Backfill: nightly.lock, Nacht-Lauf: scan.lock). Dann läuft sicher kein anderer Lauf
+    DIESER Art, und dessen Einträge ohne Ende (Prozess gestoppt/abgestürzt) werden als
+    abgebrochen geschlossen. Läufe der anderen Art bleiben unberührt – Nacht-Lauf und
+    Backfill dürfen gleichzeitig laufen."""
     import time
     c = connect()
     try:
+        if close_stale:
+            c.execute("UPDATE runs SET finished=?, ok=0, info='nicht sauber beendet (Prozess gestoppt)' "
+                      "WHERE finished IS NULL AND job=?", (int(time.time()), job))
         cur = c.execute("INSERT INTO runs(job, started) VALUES(?, ?)", (job, int(time.time())))
         c.execute("DELETE FROM runs WHERE id <= ? - 200", (cur.lastrowid,))  # nur die letzten 200
         c.commit()

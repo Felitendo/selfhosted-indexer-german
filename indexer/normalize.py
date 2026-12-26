@@ -41,6 +41,12 @@ JUNK_RE = re.compile(r"[A-Za-z0-9+/=]{16,}")
 
 SEASON_RE = re.compile(r"(?<![a-z0-9])s(\d{1,2})(?:[ ._-]?e(\d{1,3}))?(?![0-9])", re.I)
 STAFFEL_RE = re.compile(r"(?<![a-z0-9])staffel[ ._-]?(\d{1,2})(?![0-9])", re.I)
+SXE_RE = re.compile(r"(?<![a-z0-9])s(\d{1,2})[ ._-]?e(\d{1,3})(?![0-9])", re.I)
+# Fortsetzung nach S01E01: E02 / -E03 / -03 (nicht -720p)
+SXE_MORE_RE = re.compile(r"(?:[ ._]?-[ ._]?|[ ._]?)e(\d{1,3})(?![0-9])|-(\d{1,3})(?![0-9p])", re.I)
+# Folge ohne Staffel: Doku-Reihen "Titel.E03…", "Folge 12", "Episode 4"
+E_ONLY_RE = re.compile(r"(?<![a-z0-9])(?:e|ep|folge|episode)[ ._-]?(\d{2,3})(?![a-z0-9])", re.I)
+E_WORD_RE = re.compile(r"(?<![a-z0-9])(?:folge|episode)[ ._-]?(\d{1})(?![a-z0-9])", re.I)
 UHD_RE = re.compile(r"(?<![a-z0-9])(?:2160p|4k|uhd)(?![a-z0-9])", re.I)
 HD_RE = re.compile(r"(?<![a-z0-9])(?:1080[pi]|720p)(?![a-z0-9])", re.I)
 SD_RE = re.compile(r"(?<![a-z0-9])(?:xvid|divx|dvdrip|480p|576p|sd)(?![a-z0-9])", re.I)
@@ -146,18 +152,42 @@ def is_german(*texts):
     return any(GERMAN_RE.search(t) for t in texts if t)
 
 
-def season_episode(title):
+def episode_info(title):
+    """-> (staffel, folge, letzte_folge). Erkennt S01E02, Mehrfachfolgen (S01E01E02, S01E01-E03,
+    S01E01-03), reine Staffeln (S01, Staffel 1) und Folgen ohne Staffel (E03, Folge 12)."""
+    m = SXE_RE.search(title)
+    if m:
+        season, ep = int(m.group(1)), int(m.group(2))
+        end, pos = ep, m.end()
+        while True:
+            more = SXE_MORE_RE.match(title, pos)
+            if not more:
+                break
+            nxt = int(more.group(1) or more.group(2))
+            if not (end < nxt <= end + 30):
+                break
+            end, pos = nxt, more.end()
+        return season, ep, end
     m = SEASON_RE.search(title)
     if m:
-        return int(m.group(1)), (int(m.group(2)) if m.group(2) else None)
+        return int(m.group(1)), None, None
     m = STAFFEL_RE.search(title)
     if m:
-        return int(m.group(1)), None
-    return None, None
+        return int(m.group(1)), None, None
+    m = E_ONLY_RE.search(title) or E_WORD_RE.search(title)
+    if m:
+        ep = int(m.group(1))
+        return None, ep, ep
+    return None, None, None
 
 
-def category(title, season=None):
-    base = 5000 if season is not None else 2000
+def season_episode(title):
+    season, ep, _end = episode_info(title)
+    return season, ep
+
+
+def category(title, season=None, episode=None):
+    base = 5000 if (season is not None or episode is not None) else 2000
     if UHD_RE.search(title):
         return base + 45
     if HD_RE.search(title):

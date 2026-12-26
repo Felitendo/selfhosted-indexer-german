@@ -187,6 +187,33 @@ class Proxy(unittest.TestCase):
         with urllib.request.urlopen(link) as r:
             self.assertIn(b"self1@x", r.read())
 
+    def test_own_complete_release_wins_duplicates(self):
+        from indexer import normalize, config
+        c = self.db.connect()
+        for rkey, t, comp in (("d1", "Der.Film.2023.German.DL.1080p.BluRay.x264-GRP", 1.0),     # = a1/b1, vollständig
+                              ("d2", "Der.Film.2023.German.DL.1080p.WEB.h264-ABC", 0.95)):     # = a2, nur 95 %
+            c.execute("INSERT INTO releases(rkey,title,title_compact,title_words,grp,category,posted,added,size,complete,files)"
+                      " VALUES(?,?,?,?,'g',2040,?,0,4000000000,?,1)",
+                      (rkey, t.lower(), normalize.compact(t), normalize.title_words(t), int(NOW - 3600), comp))
+        c.commit()
+        try:
+            self.proxy._cool.clear()
+            src = {t.lower(): s for t, s, _l in self.items("t=movie&q=film&apikey=secret")[0]}
+            self.assertEqual(src["der.film.2023.german.dl.1080p.bluray.x264-grp"], "self", "eigenes 100%-Release gewinnt")
+            self.assertEqual(src["der.film.2023.german.dl.1080p.web.h264-abc"], "A", "95 % reicht nicht -> Upstream bleibt")
+            self.assertEqual(sum(1 for t in src if t == "der.film.2023.german.dl.1080p.bluray.x264-grp"), 1, "weiterhin nur einmal")
+            os.environ["PROXY_PREFER_SELF"] = "0"
+            importlib.reload(config)
+            self.proxy._cool.clear()
+            src = {t.lower(): s for t, s, _l in self.items("t=movie&q=film&apikey=secret")[0]}
+            self.assertEqual(src["der.film.2023.german.dl.1080p.bluray.x264-grp"], "A", "abschaltbar")
+        finally:
+            os.environ["PROXY_PREFER_SELF"] = "1"
+            importlib.reload(config)
+            c.execute("DELETE FROM releases WHERE rkey IN ('d1','d2')")
+            c.commit()
+            c.close()
+
     def test_auth_caps_and_unknown_option(self):
         body, _h = self.get("t=movie&q=film")
         self.assertIn(b'code="100"', body)
