@@ -74,11 +74,11 @@ def _yenc(data):
 
 def _par2(names):
     # echte PAR2-Struktur: Magic(8) Length(8) PacketMD5(16) RecoverySetID(16) Typ(16) Body
-    # FileDesc-Body: FileMD5(16) Hash16k(16) Size(8) -> Name NUL-terminiert (Offset 104 im Paket)
+    # FileDesc-Body: FileID(16) FileMD5(16) Hash16k(16) Size(8) -> Name NUL-terminiert (Offset 120 im Paket)
     data = bytearray()
     for fn in names:
         name = fn.encode() + b"\x00"
-        bodyd = b"\x00" * 16 + b"\x00" * 16 + _struct.pack("<Q", 1000) + name
+        bodyd = b"\x11" * 16 + b"\x22" * 16 + b"\x33" * 16 + _struct.pack("<Q", 1000) + name
         ln = 64 + len(bodyd)
         pkt = bytearray(b"PAR2\0PKT" + _struct.pack("<Q", ln) + b"\x00" * 16
                         + b"\x00" * 16 + b"PAR 2.0\0FileDesc" + bodyd)

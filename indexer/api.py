@@ -71,34 +71,38 @@ def _int(v):
 
 
 def _text_filter(q):
-    """Query → [(spalte, LIKE-Muster)]. Tokens sind nach compact() nur a-z0-9."""
+    """Query → [(spalte, [LIKE-Muster, …])] – je Token eine ODER-Gruppe seiner Umlaut-Formen.
+    Tokens sind nach compact() nur a-z0-9."""
     out = []
     for tok in re.split(r"[^\w]+", q):
         tok = normalize.compact(tok)
         if not tok:
             continue
         if len(tok) >= 4:
-            # langes Token: Substring im kompakten Titel ("film" findet "Filme")
-            out.append(("title_compact", f"%{tok}%"))
+            # langes Token: Substring im kompakten Titel ("film" findet "Filme"),
+            # dazu Umschriften: "sturme" findet auch "Stuerme"/"Stürme"
+            out.append(("title_compact", [f"%{f}%" for f in normalize.umlaut_forms(tok)]))
         else:
             # kurzes Token (<= 3): nur Wortanfang via title_words ("ray" findet nicht "bluray")
-            out.append(("title_words", f"%|{tok}%"))
+            out.append(("title_words", [f"%|{tok}%"]))
     return out
 
 
 def _text_clause(q, use_fts):
-    """Eine Suchalternative -> (SQL, args) mit UND über alle Tokens; (None, []) ohne Tokens."""
+    """Eine Suchalternative -> (SQL, args): UND über alle Tokens, ODER über die Formen eines
+    Tokens; (None, []) ohne Tokens."""
     parts, args, match = [], [], []
-    for col, pat in _text_filter(q):
-        core = pat.strip("%")
-        if use_fts and len(core) >= 3:
+    for col, pats in _text_filter(q):
+        cores = [p.strip("%") for p in pats]
+        if use_fts and all(len(c) >= 3 for c in cores):
             # Trigram-Phrase = exakt dieselbe Substring-Semantik wie LIKE '%core%',
             # aber direkt aus dem Index (ohne Nachprüfung in releases)
-            match.append(f'{col} : "{core}"')
+            alts = [f'{col} : "{c}"' for c in cores]
+            match.append(alts[0] if len(alts) == 1 else "(" + " OR ".join(alts) + ")")
         else:
             # < 3 Zeichen kann Trigram nicht indizieren (oder kein FTS): klassisches LIKE
-            parts.append(f"{col} LIKE ?")
-            args.append(pat)
+            parts.append("(" + " OR ".join(f"{col} LIKE ?" for _ in pats) + ")")
+            args += pats
     if match:
         parts.append("id IN (SELECT rowid FROM releases_fts WHERE releases_fts MATCH ?)")
         args.append(" AND ".join(match))

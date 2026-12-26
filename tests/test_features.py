@@ -202,6 +202,22 @@ class Features(unittest.TestCase):
         self.assertEqual(self.titles({"q": "Late Night Show", "season": "2026", "ep": "12/24"}, tv=True),
                          ["Late.Night.Show.2026.12.24.German.720p.WEB.h264"], "Datums-Serie season=YYYY&ep=MM/DD")
 
+    def test_umlaut_spellings_all_directions(self):
+        self.add("Hellboy.Animated.Schwert.der.Stuerme.German.ML.2006.PAL.DVDR")
+        self.add("Weihnachts Zeit - Du bist mein schönstes Geschenk - German")
+        self.add("Der.Konig.der.Lowen.1994.German.720p")
+        self.add("Blue.Beetle.2023.German.DL.1080p")
+        self.add("Andere.Serie.2023.German.1080p.BluRay")
+        for q, want in (("schwert der stürme", 1), ("schwert der stuerme", 1), ("schwert der sturme", 1),
+                        ("mein schönstes", 1), ("mein schoenstes", 1), ("mein schonstes", 1),
+                        ("der koenig der loewen", 1), ("der könig der löwen", 1), ("der konig der lowen", 1)):
+            self.assertEqual(len(self.titles({"q": q})), want, q)
+        self.assertEqual(self.titles({"q": "blue"}), ["Blue.Beetle.2023.German.DL.1080p"], "blue findet kein BluRay")
+        for use_fts in (True, False):
+            sql, args = self.api._text_clause("schwert der sturme", use_fts)
+            hits = self.conn.execute(f"SELECT COUNT(*) FROM releases WHERE {sql}", args).fetchone()[0]
+            self.assertEqual(hits, 1, f"mit und ohne FTS (use_fts={use_fts})")
+
     def test_title_variants(self):
         self.add("Tom.und.Jerry.Der.Film.2021.German.720p")
         self.add("Tom.and.Jerry.2021.German.DL.1080p")

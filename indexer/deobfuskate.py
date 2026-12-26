@@ -8,15 +8,16 @@ steht meist der echte Titel. Dieser Lauf löst die Namen auf:
   PAR2 (kleinste zuerst) -> Dateinamen -> größte Videodatei = Titel
   Fallback NFO -> Titelzeile
   deutsch?     -> Release befördern (Titel/Kategorie aktualisieren)
-  nicht deutsch oder klar erkennbar fremdsprachig -> Release löschen
-  unauflösbar  -> stehen lassen; TTL-Aufräumjob entfernt alte Pseudos
+  eindeutig fremdsprachig (Sprach-Tag) -> Release löschen
+  sonst (z. B. Szene-Archivname "grp-film-720.r00" ohne Sprache) -> stehen lassen;
+  TTL-Aufräumjob entfernt alte Pseudos
 
 Zusätzlich: --probe misst ohne DB-Änderung, wie viele aktuelle obfuskierte
 Posts überhaupt auflösbar sind (Entscheidungsgrundlage).
 
-PAR2-Paketaufbau (Spec): Magic(8) Length(8) MD5(16) Type(16) Body.
-FileDesc-Body: FileMD5(16) MD5-16k(16) Size(8) Name(NUL-terminiert)
-=> Name beginnt bei Offset 48+40=88.
+PAR2-Paketaufbau (Spec): Magic(8) Length(8) PacketMD5(16) RecoverySetID(16) Type(16) Body.
+FileDesc-Body: FileID(16) FileMD5(16) MD5-16k(16) Length(8) Name(NUL-terminiert)
+=> Name ab Paket-Offset 120, Länge bei 112 (an echten PAR2-Dateien aus dem Usenet geprüft).
 
 python -m indexer.deobfuskate [--limit N] [--group g] | --probe
 """
@@ -62,11 +63,12 @@ def ydecode(lines):
     return bytes(out)
 
 
-# PAR2-Paketaufbau (Spec, an echten Paketen verifiziert):
+# PAR2-Paketaufbau (Spec; an echten PAR2 aus dem Usenet geprüft, 26.12.2026):
 #   Magic(8) Length(8) PacketMD5(16) RecoverySetID(16) | Typ(16) ab Offset 48 | Body ab 64
-# FileDesc-Body: FileMD5(16) Hash16k(16) FileLength(8) -> Name NUL-terminiert ab Offset 104
+# FileDesc-Body: FileID(16) FileMD5(16) Hash16k(16) FileLength(8) -> Name NUL-terminiert ab 120.
+# Bis 26.12. stand hier 104 (FileID vergessen): gelesen wurden Hash-Bytes statt des Namens.
 _PKT_TYPE_OFF = 48
-_NAME_OFF = 104
+_NAME_OFF = 120
 
 
 def par2_filenames(data):
@@ -114,8 +116,10 @@ def clean_release_name(name):
     name = (name or "").strip().strip('"')
     if not name:
         return ""
+    if any(not ch.isprintable() for ch in name):
+        return ""  # Binärmüll (z. B. falsch gelesenes PAR2-Feld) ist nie ein Name
     name = normalize._clean(normalize._strip_ext(name))
-    if len(name) < 4 or normalize.is_junk(name):
+    if len(name) < 4 or normalize.is_junk(name) or not normalize.release_like(name):
         return ""
     return name
 
@@ -164,6 +168,11 @@ def _title_from_nfo(nntp, candidates):
 def run(limit=None, group=None):
     conn = db.connect()
     _ttl_cleanup(conn)  # zuerst: abgelaufene Pseudos gar nicht erst laden/anfragen
+    if not config.OBFUSKATE_GROUPS and not group:
+        # abgeschaltet: keine NNTP-Abrufe; Rest-Pseudos räumt die TTL ab
+        log.info("Deobfuskation aus (OBFUSKATE_GROUPS leer) – nur TTL-Aufräumen")
+        conn.close()
+        return
     where = ["r.title = ''"]
     args = []
     if group:
@@ -216,11 +225,16 @@ def run(limit=None, group=None):
                              cat, season, episode, episode_end, db.PARSE_V, rid))
                     renamed += 1
                     log.info("Release %d -> %s", rid, new_title)
-                else:
-                    # aufgelöst, aber nicht deutsch -> Publisher-Müll, weg damit
+                elif normalize.is_foreign(new_title):
+                    # eindeutig andere Sprache -> nicht unser Release, weg damit
                     with conn:
                         conn.execute("DELETE FROM releases WHERE id=?", (rid,))
                     deleted += 1
+                    log.info("Release %d gelöscht (fremdsprachig: %s)", rid, new_title[:80])
+                else:
+                    # Name gefunden, aber ohne Sprach-Beleg (oft Szene-Archivname "grp-film-720.r00"):
+                    # nicht raten, stehen lassen
+                    unresolved += 1
             else:
                 unresolved += 1
             done = renamed + deleted + unresolved

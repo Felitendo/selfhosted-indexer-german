@@ -42,18 +42,18 @@ def _like_ids(conn, q):
     text = api._text_filter(q)
     if not text:
         return sorted(r[0] for r in conn.execute("SELECT id FROM releases"))
-    conds = " AND ".join(f"{c} LIKE ?" for c, _ in text)
-    return sorted(r[0] for r in conn.execute(f"SELECT id FROM releases WHERE {conds}", [p for _, p in text]))
+    conds = " AND ".join("(" + " OR ".join(f"{c} LIKE ?" for _ in ps) + ")" for c, ps in text)
+    return sorted(r[0] for r in conn.execute(f"SELECT id FROM releases WHERE {conds}", [p for _, ps in text for p in ps]))
 
 
 def _fts_ids(conn, q):
     text = api._text_filter(q)
     if not text:
         return sorted(r[0] for r in conn.execute("SELECT id FROM releases"))
-    conds = " AND ".join(f"{c} LIKE ?" for c, _ in text)
+    conds = " AND ".join("(" + " OR ".join(f"{c} LIKE ?" for _ in ps) + ")" for c, ps in text)
     return sorted(r[0] for r in conn.execute(
         f"SELECT id FROM releases WHERE id IN (SELECT rowid FROM releases_fts WHERE {conds})",
-        [p for _, p in text]))
+        [p for _, ps in text for p in ps]))
 
 
 def _integrity(conn):

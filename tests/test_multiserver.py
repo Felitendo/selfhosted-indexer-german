@@ -421,6 +421,13 @@ class MultiServer(unittest.TestCase):
         self.assertEqual(self.sql("SELECT finished FROM runs WHERE job='nightly'")[0][0], None,
                          "Backfill schließt keinen laufenden Nacht-Lauf")
 
+    def test_obfuscation_off_by_default(self):
+        self.env(OBFUSKATE_GROUPS="")
+        self.assertEqual(self.config.OBFUSKATE_GROUPS, (), "leer = aus")
+        self.env(OBFUSKATE_GROUPS="a.b.tv.german")
+        self.assertEqual(self.config.OBFUSKATE_GROUPS, ("alt.binaries.tv.german",))
+        self.env(OBFUSKATE_GROUPS="none")
+
     def test_second_nightly_skipped(self):
         self._hold("scan.lock")
         self.assertEqual(self.nightly.run(), 1)

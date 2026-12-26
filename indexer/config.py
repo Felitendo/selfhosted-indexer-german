@@ -96,12 +96,13 @@ XOVER_BLOCK = _int("XOVER_BLOCK", 10000)
 BACKFILL_ARTICLES = _int("BACKFILL_ARTICLES", 500000)  # Erstscan: so viele Artikel rückwärts pro Gruppe
 BACKFILL_PER_NIGHT = _int("BACKFILL_PER_NIGHT", 0)  # Dynamic-Modus: pro Nacht N Artikel tiefer (0 = aus)
 
-# Deobfuskation (PAR2/NFO): obfuskierte Posts als unbenannte Pseudos indizieren
-# Default nur tv.german: laut PAR2-Probe (Dez. 2026) greift die Deobfuskation nur dort (~9 %);
-# hdtv.german erzeugte im Backfill ~24.000 Pseudos = 81 % aller Segmente ohne einen Treffer.
-# Leer (auch "${OBFUSKATE_GROUPS:-}" aus dem Stack) = Default; "none" = keine Pseudos.
-_obf = os.environ.get("OBFUSKATE_GROUPS", "").strip() or "alt.binaries.tv.german"
-OBFUSKATE_GROUPS = () if _obf.lower() == "none" else tuple(
+# Deobfuskation (PAR2/NFO): obfuskierte Posts als unbenannte Pseudos indizieren.
+# Default AUS: Messung mit korrektem PAR2-Parser (26.12.2026) – tv.german 1 von 50 Kandidaten
+# auflösbar, hdtv.german ohne obfuskierte Posts. PAR2 nennt meist nur Archivteile (.r00), NFOs
+# fehlen. Die Pseudos kosten Segmente/DB-Platz ohne Ertrag. Einschalten: Gruppen kommagetrennt.
+# Leer (auch "${OBFUSKATE_GROUPS:-}" aus dem Stack) oder "none" = aus.
+_obf = os.environ.get("OBFUSKATE_GROUPS", "").strip()
+OBFUSKATE_GROUPS = () if not _obf or _obf.lower() == "none" else tuple(
     ("alt.binaries." + g.strip()[4:]) if g.strip().startswith("a.b.") else g.strip()
     for g in _obf.split(",") if g.strip())
 OBFUSKATE_TTL_DAYS = _int("OBFUSKATE_TTL_DAYS", 3)  # unbenannte Pseudos nach X Tagen löschen

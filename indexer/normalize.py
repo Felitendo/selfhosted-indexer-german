@@ -157,6 +157,19 @@ def is_german(*texts):
     return any(GERMAN_RE.search(t) for t in texts if t)
 
 
+# eindeutige Szene-Sprachtags anderer Sprachen (keine Wörter wie "dan", "fin", "nor", die in Titeln vorkommen)
+FOREIGN_RE = re.compile(
+    r"(?<![a-z0-9])(?:french|truefrench|vff|vfq|vostfr|ita|italian|spanish|castellano|latino|esp|"
+    r"dutch|flemish|nl|polish|pl|russian|rus|swedish|danish|norwegian|finnish|hungarian|czech|turkish|"
+    r"hindi|tamil|telugu|korean|japanese|chinese|portuguese|brazilian|greek|hebrew|arabic|thai|"
+    r"vietnamese)(?![a-z0-9])", re.I)
+
+
+def is_foreign(title):
+    """Eindeutig anderssprachig (und nicht zugleich deutsch)."""
+    return bool(FOREIGN_RE.search(title)) and not is_german(title)
+
+
 AUDIO_DE_RE = re.compile(r"(?<![a-z0-9])(?:german|deutsch|dubbed)(?![a-z0-9])", re.I)
 # "German.Subbed", "german sub", "GER.SUBS", "Untertitel": deutsche Untertitel, NICHT deutsches Audio
 SUBS_DE_RE = re.compile(r"(?<![a-z0-9])(?:german|deutsch|ger)[ ._-]?(?:sub(?:bed|s)?|untertitel)(?![a-z0-9])", re.I)
@@ -183,6 +196,40 @@ def languages(title):
 
 _UML_PLAIN = str.maketrans({"ä": "a", "ö": "o", "ü": "u", "Ä": "A", "Ö": "O", "Ü": "U"})
 _AND_RE = re.compile(r"\s*&\s*|(?<![a-z0-9])(?:und|and)(?![a-z0-9])", re.I)
+
+
+def umlaut_forms(tok, limit=8):
+    """Schreibformen EINES kompakten Such-Tokens (a-z0-9) für Umlaut-Umschriften.
+
+    - e einfügen: "sturme" -> auch "stuerme" (Release "Stuerme"/"Stürme", compact = ue)
+    - e entfernen: "koenig" -> auch "konig" (Release "Konig.der.Lowen") – nur wenn das
+      Ergebnis >= 5 Zeichen hat, sonst fände "blue" -> "blu" jedes "Bluray".
+    Nie zurück zu ä/ö/ü (gibt es im kompakten Titel ohnehin nicht)."""
+    if not tok.isalpha():
+        return [tok]
+    forms = [tok]
+    # e einfügen hinter a/o/u, das nicht schon ein e danach hat (höchstens 3 Stellen)
+    vowels = "aeiou"
+    pos = [i for i, ch in enumerate(tok)
+           if ch in "aou" and i + 1 < len(tok) and tok[i + 1] != "e"
+           and tok[i + 1] != ch and not (i > 0 and tok[i - 1] == ch and tok[i - 1] in vowels)][:3]
+    for mask in range(1, 1 << len(pos)):
+        w, shift = tok, 0
+        for b, i in enumerate(pos):
+            if mask >> b & 1:
+                w = w[:i + 1 + shift] + "e" + w[i + 1 + shift:]
+                shift += 1
+        forms.append(w)
+    # e entfernen aus ae/oe/ue
+    rm = re.sub(r"([aou])e", r"\1", tok)
+    if rm != tok and len(rm) >= 5:
+        forms.append(rm)
+    seen, out = set(), []
+    for f in forms:
+        if f not in seen:
+            seen.add(f)
+            out.append(f)
+    return out[:limit]
 
 
 def title_variants(t):
