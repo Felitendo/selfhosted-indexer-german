@@ -1,0 +1,16 @@
+# Lokale Konfiguration
+.env
+
+# Laufzeit / Build
+data/
+.build/
+*.db
+*.db-wal
+*.db-shm
+*.db.bak*
+*.lock
+__pycache__/
+*.pyc
+
+# System
+.DS_Store

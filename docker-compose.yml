@@ -1,0 +1,39 @@
+name: deutsch-indexer
+
+x-common: &common
+  build: .
+  image: deutsch-indexer:latest
+  env_file: .env
+  user: "${PUID:-1000}:${PGID:-1000}"
+  volumes:
+    - ./data:/data
+    - ./groups.txt:/app/groups.txt:ro
+
+services:
+  # Newznab-API – läuft dauerhaft
+  api:
+    <<: *common
+    command: ["python", "-m", "indexer.api"]
+    ports:
+      - "${API_PORT:-8080}:8080"
+    restart: on-failure
+
+  # Nightly (Scan + Prune) als One-Shot – wird vom systemd-Timer gestartet:
+  #   docker compose run --rm nightly
+  nightly:
+    <<: *common
+    command: ["python", "-m", "indexer.nightly"]
+    profiles: ["manual"]
+    healthcheck:
+      disable: true
+    restart: "no"
+
+  # Alternative ohne systemd: eingebauter Scheduler (täglich NIGHTLY_AT, TZ)
+  #   docker compose --profile scheduler up -d
+  scheduler:
+    <<: *common
+    command: ["python", "-m", "indexer.scheduler"]
+    profiles: ["scheduler"]
+    healthcheck:
+      disable: true
+    restart: unless-stopped

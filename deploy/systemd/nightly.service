@@ -1,0 +1,11 @@
+[Unit]
+Description=Deutsch-Indexer Nightly (inkrementeller Scan + HEAD-Prune)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/deutsch-indexer
+ExecStart=/usr/bin/docker compose run --rm nightly
+TimeoutStartSec=12h
