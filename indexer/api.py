@@ -51,10 +51,10 @@ def caps_xml():
         "<searching>"
         '<search available="yes" supportedParams="q"/>'
         + ('<tv-search available="yes" supportedParams="q,season,ep,tvdbid,imdbid,tmdbid"/>'
-           '<movie-search available="yes" supportedParams="q,imdbid,tmdbid"/>'
+           '<movie-search available="yes" supportedParams="q,imdbid,tmdbid,year"/>'
            if config.TMDB_API_KEY else
            '<tv-search available="yes" supportedParams="q,season,ep"/>'
-           '<movie-search available="yes" supportedParams="q"/>') +
+           '<movie-search available="yes" supportedParams="q,year"/>') +
         '<audio-search available="no" supportedParams=""/>'
         '<book-search available="no" supportedParams=""/>'
         "</searching>"
@@ -107,35 +107,75 @@ def _text_clause(q, use_fts):
 
 ID_PARAMS = ("imdbid", "tmdbid", "tvdbid")
 YEAR_TAIL = re.compile(r"[\s._-](?:19|20)\d{2}$")
+# t=search mit Folge am Ende (AIOStreams "Forced Query": "emily in paris S06E10" / "… S06")
+SXE_TAIL = re.compile(r"[\s._-]+s(\d{1,2})(?:[\s._-]?e(\d{1,3}))?$", re.I)
+DATE_EP = re.compile(r"^(\d{1,2})/(\d{1,2})$")  # Datums-Serien: season=YYYY&ep=MM/DD
 
 
-def search(params, tv=False, movie=False):
+def search(params, tv=False, movie=False, _strict_year=True):
     where, args = [], []
+    params = dict(params)
     q = params.get("q", "").strip()
     conn = get_db()
     limit = min(_int(params.get("limit")) or config.MAX_RESULTS, config.MAX_RESULTS)
     offset = max(_int(params.get("offset")) or 0, 0)
+    year = _int(params.get("year"))
+    if movie and year and q and not YEAR_TAIL.search(q):
+        q = f"{q} {year}"  # year-Parameter wie "Titel Jahr" behandeln
+    tv_like = tv
+    if not tv and not movie and q:
+        m = SXE_TAIL.search(q)
+        if m and m.start() > 0:  # "titel S06E10" -> Serie mit Staffel/Folge-Filter
+            q = q[:m.start()].strip()
+            params.setdefault("season", m.group(1))
+            if m.group(2):
+                params.setdefault("ep", m.group(2))
+            tv_like = True
     # Suchalternativen: q und – bei ID-Suche – deutscher + Originaltitel von TMDB (ODER-verknüpft)
     alts = [q] if q else []
+    year_applied = False
     if (tv or movie) and any(params.get(k, "").strip() for k in ID_PARAMS):
         res = tmdb.resolve(conn, "tv" if tv else "movie", params)
         if res:
+            titles = res["titles"]
+            if movie and _strict_year and (res.get("year") or year):
+                # Film per ID: mit Jahr, damit ein Remake gleichen Namens nicht mitkommt
+                # (findet das nichts, unten ein zweiter Versuch ohne Jahr)
+                y = res.get("year") or year
+                titles = [t if YEAR_TAIL.search(t) else f"{t} {y}" for t in titles]
+                year_applied = True
             seen = {normalize.compact(a) for a in alts}
-            alts += [t for t in res["titles"] if normalize.compact(t) not in seen]
+            alts += [t for t in titles if normalize.compact(t) not in seen]
         elif not q:
             # nur eine ID, kein Titel und keine Auflösung: lieber nichts als die neuesten 100
             log.info("ID-Suche ohne Titel nicht auflösbar (%s) – keine Treffer",
                      ",".join(k for k in ID_PARAMS if params.get(k)))
             return [], 0, offset
-    elif q and (tv or movie or YEAR_TAIL.search(q)):
+    elif q and (tv_like or movie or YEAR_TAIL.search(q)):
         # nur Freitext (z. B. AIOStreams "revenge 2026"): englischen/Originaltitel über TMDB in
         # den deutschen Titel übersetzen; t=search nur mit Jahr am Ende -> als Film
-        kind = "tv" if tv else "movie"
+        kind = "tv" if tv_like else "movie"
         seen = {normalize.compact(a) for a in alts}
         for t in tmdb.query_titles(conn, kind, q):
             if normalize.compact(t) not in seen:
                 seen.add(normalize.compact(t))
                 alts.append(t)
+    elif q:
+        # allgemeine Suche ohne Jahr/Folge: nur übersetzen, wenn der Titel bei TMDB EINDEUTIG ist
+        _kind, titles = tmdb.unique_titles(conn, q)
+        seen = {normalize.compact(a) for a in alts}
+        for t in titles:
+            if normalize.compact(t) not in seen:
+                seen.add(normalize.compact(t))
+                alts.append(t)
+    # Schreibvarianten: Umlaute ohne e ("Konig"), "&" / "und" / "and"
+    expanded, seen = [], set()
+    for a in alts:
+        for v in normalize.title_variants(a):
+            if normalize.compact(v) not in seen:
+                seen.add(normalize.compact(v))
+                expanded.append(v)
+    alts = expanded
     use_fts = db.has_fts(conn)
     clauses = []
     for a in alts:
@@ -145,7 +185,13 @@ def search(params, tv=False, movie=False):
             args += a_args
     if clauses:
         where.append("(" + " OR ".join(clauses) + ")")
-    if tv:
+    date_ep = DATE_EP.match(str(params.get("ep", "")).strip()) if tv_like else None
+    if date_ep and (_int(params.get("season")) or 0) >= 1900:
+        # Datums-Serie (Talkshow, Nachrichten): "Show.2026.12.24…" statt Staffel/Folge
+        d = f"{_int(params['season']):04d}{int(date_ep.group(1)):02d}{int(date_ep.group(2)):02d}"
+        where.append("title_compact LIKE ?")
+        args.append(f"%{d}%")
+    elif tv_like:
         season, ep = _int(params.get("season")), _int(params.get("ep"))
         if season is not None:
             if ep is not None and clauses:
@@ -181,6 +227,8 @@ def search(params, tv=False, movie=False):
         args.append(int(time.time()) - maxage * 86400)
     sql_where = " WHERE " + " AND ".join(where) if where else ""
     total = conn.execute(f"SELECT COUNT(*) FROM releases{sql_where}", args).fetchone()[0]
+    if not total and year_applied:
+        return search(params, tv=tv, movie=movie, _strict_year=False)
     rows = conn.execute(
         f"SELECT * FROM releases{sql_where} ORDER BY posted DESC LIMIT ? OFFSET ?", args + [limit, offset]
     ).fetchall()
@@ -203,6 +251,11 @@ def rss_xml(rows, total, offset, base, apikey):
             attrs.append(("season", f"S{r['season']:02d}"))
         if r["episode"] is not None:
             attrs.append(("episode", f"E{r['episode']:02d}"))
+        audio, subs = normalize.languages(r["title"])
+        if audio:
+            attrs.append(("language", ",".join(audio)))
+        if subs:
+            attrs.append(("subs", ",".join(subs)))
         attr_xml = "".join(f"<newznab:attr name={xa(n)} value={xa(v)}/>" for n, v in attrs)
         items.append(
             "<item>"

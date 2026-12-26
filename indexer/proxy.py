@@ -167,6 +167,11 @@ def _own(params):
             attrs.append(("season", f"S{r['season']:02d}"))
         if r["episode"] is not None:
             attrs.append(("episode", f"E{r['episode']:02d}"))
+        audio, subs = normalize.languages(r["title"])
+        if audio:
+            attrs.append(("language", ",".join(audio)))
+        if subs:
+            attrs.append(("subs", ",".join(subs)))
         out.append({"title": r["title"], "uid": str(r["id"]), "size": r["size"], "pub": r["posted"] or 0,
                     "attrs": attrs, "category": normalize.CATEGORY_NAMES.get(cat, "Other"),
                     "complete": r["complete"]})
@@ -282,7 +287,7 @@ def caps_xml():
             '<registration available="no" open="no"/><searching>'
             '<search available="yes" supportedParams="q"/>'
             '<tv-search available="yes" supportedParams="q,season,ep,tvdbid,imdbid,tmdbid"/>'
-            '<movie-search available="yes" supportedParams="q,imdbid,tmdbid"/>'
+            '<movie-search available="yes" supportedParams="q,imdbid,tmdbid,year"/>'
             '<audio-search available="no" supportedParams=""/><book-search available="no" supportedParams=""/>'
             f"</searching><categories>{''.join(cats)}</categories></caps>\n")
 

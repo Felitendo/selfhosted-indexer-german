@@ -189,30 +189,64 @@ def query_titles(conn, kind, q):
     want = _compact(title)
     if len(want) < 2:
         return []
-    k = f"v2:q:{kind}:{want}:{year or ''}"
-    ids = _cache_get(conn, k)
+    ids = _exact_ids(conn, kind, title, year)
     if ids is None:
-        params = {"query": title, "language": "en-US", "include_adult": "false"}
-        if year:
-            params["year" if kind == "movie" else "first_air_date_year"] = str(year)
-        res = _get(f"/search/{'movie' if kind == 'movie' else 'tv'}", params)
-        if res is None:
-            return []  # Fehler: nicht cachen, beim nächsten Mal erneut versuchen
-        ids = []
-        for r in (res.get("results") or [])[:10]:
-            names = (r.get("title"), r.get("original_title")) if kind == "movie" else (r.get("name"), r.get("original_name"))
-            if not any(_compact(n) == want for n in names if n):
-                continue
-            date = r.get("release_date" if kind == "movie" else "first_air_date") or ""
-            if kind == "movie" and year and date[:4].isdigit() and abs(int(date[:4]) - year) > 1:
-                continue
-            ids.append(r["id"])
-            if len(ids) >= 2:
-                break
-        _cache_put(conn, k, ids)
+        return []
     out = []
-    for tid in ids:
+    for tid in ids[:2]:
         res = resolve(conn, kind, {"tmdbid": str(tid)})
         for t in (res or {}).get("titles", []):
             out.append(f"{t} {year}" if (year and kind == "movie") else t)
     return out
+
+
+def unique_titles(conn, q):
+    """Allgemeine Suche (t=search) OHNE Jahr: nur übersetzen, wenn TMDB genau EIN Werk
+    (Film oder Serie) mit exakt diesem englischen/Originaltitel kennt. -> (kind, titel) | (None, [])"""
+    q = (q or "").strip()
+    if not config.TMDB_API_KEY or len(_compact(q)) < 2:
+        return None, []
+    hits = []
+    for kind in ("movie", "tv"):
+        ids = _exact_ids(conn, kind, q, None)
+        if ids is None:
+            return None, []  # TMDB-Fehler: lieber nichts als halb
+        hits += [(kind, i) for i in ids]
+        if len(hits) > 1:
+            return None, []  # mehrdeutig ("Revenge"): nicht raten
+    if len(hits) != 1:
+        return None, []
+    kind, tid = hits[0]
+    res = resolve(conn, kind, {"tmdbid": str(tid)})
+    return kind, list((res or {}).get("titles", []))
+
+
+def _exact_ids(conn, kind, title, year):
+    """TMDB-IDs (höchstens 10), deren englischer oder Originaltitel EXAKT `title` ist –
+    bei Filmen mit Jahr ±1. None bei TMDB-Fehler. Gecacht."""
+    want = _compact(title)
+    k = f"v3:q:{kind}:{want}:{year or ''}"
+    ids = _cache_get(conn, k)
+    if ids is None:
+        ids = []
+        # en-US: englischer Titel ("revenge"); de-DE: deutscher Titel ("Der König der Löwen"
+        # soll auch "The.Lion.King.1994.German…" finden). Verglichen wird immer EXAKT.
+        for lang in ("en-US", "de-DE"):
+            params = {"query": title, "language": lang, "include_adult": "false"}
+            if year:
+                params["year" if kind == "movie" else "first_air_date_year"] = str(year)
+            res = _get(f"/search/{'movie' if kind == 'movie' else 'tv'}", params)
+            if res is None:
+                return None  # Fehler: nicht cachen, beim nächsten Mal erneut versuchen
+            for r in (res.get("results") or [])[:10]:
+                names = ((r.get("title"), r.get("original_title")) if kind == "movie"
+                         else (r.get("name"), r.get("original_name")))
+                if not any(_compact(n) == want for n in names if n):
+                    continue
+                date = r.get("release_date" if kind == "movie" else "first_air_date") or ""
+                if kind == "movie" and year and date[:4].isdigit() and abs(int(date[:4]) - year) > 1:
+                    continue
+                if r["id"] not in ids:
+                    ids.append(r["id"])
+        _cache_put(conn, k, ids)
+    return ids

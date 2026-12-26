@@ -47,7 +47,15 @@ class FakeTMDB(BaseHTTPRequestHandler):
         TMDB_LOG.append(self.path)
         from urllib.parse import parse_qs, urlparse
         qs = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
-        if self.path.startswith("/search/movie"):
+        de = qs.get("language", "").startswith("de")
+        lion = {"der könig der löwen", "der koenig der loewen", "the lion king"}
+        if self.path.startswith("/search/movie") and qs.get("query", "").lower() in lion:
+            body = {"results": [
+                {"id": 8587, "title": "Der König der Löwen" if de else "The Lion King",
+                 "original_title": "The Lion King", "release_date": "1994-06-23"},
+                {"id": 420818, "title": "Der König der Löwen" if de else "The Lion King",
+                 "original_title": "The Lion King", "release_date": "2019-07-12"}]}
+        elif self.path.startswith("/search/movie"):
             body = {"results": [] if qs.get("query", "").lower() != "revenge" else [
                 {"id": 777, "title": "Revenge of the Nerds", "original_title": "Revenge of the Nerds", "release_date": "2026-03-01"},
                 {"id": 1620334, "title": "Revenge", "original_title": "Zemsta", "release_date": "2026-12-23"},
@@ -63,6 +71,15 @@ class FakeTMDB(BaseHTTPRequestHandler):
             body = {"results": [{"iso_3166_1": "AT", "title": "Jim hat immer Recht"}]}
         elif self.path.startswith("/tv/1739"):
             body = {"id": 1739, "name": "Immer wieder Jim", "original_name": "According to Jim", "first_air_date": "2001-10-03"}
+        elif self.path.startswith("/find/tt0110357") or self.path.startswith("/movie/8587?"):
+            m = {"id": 8587, "title": "Der König der Löwen", "original_title": "The Lion King",
+                 "release_date": "1994-06-23"}
+            body = {"movie_results": [m]} if self.path.startswith("/find") else m
+        elif self.path.startswith("/movie/8587/alternative_titles"):
+            body = {"titles": [{"iso_3166_1": "AT", "title": "Der Konig der Lowen"}]}
+        elif self.path.startswith("/find/75926"):
+            body = {"tv_results": [{"id": 1739, "name": "Immer wieder Jim", "original_name": "According to Jim",
+                                    "first_air_date": "2001-10-03"}]}
         elif self.path.startswith("/find/tt0305357"):
             body = {"movie_results": [{"id": 9471, "title": "3 Engel für Charlie - Volle Power",
                                        "original_title": "Charlie's Angels: Full Throttle", "release_date": "2003-06-27"}]}
@@ -136,6 +153,78 @@ class Features(unittest.TestCase):
 
     def titles(self, params, **kw):
         return sorted(r["title"] for r in self.api.search(params, **kw)[0])
+
+    # ---------- Titelsprachen: Abnahmetests (deutscher UND englischer Titel, ein Werk) ----------
+    def _lion(self):
+        keep = ["Der.Koenig.der.Loewen.1994.German.1080p.BluRay.x264-GRP",
+                "The.Lion.King.1994.German.DL.1080p.BluRay.x264-GRP",
+                "Der.Konig.der.Lowen.1994.German.720p.BluRay.x264-GRP"]
+        for t in keep:
+            self.add(t)
+        self.add("Der.Koenig.der.Loewen.2019.German.DL.2160p.WEB.h265-GRP")   # Remake
+        self.add("The.Lion.King.2019.German.1080p.WEB.h264-GRP")              # Remake
+        return sorted(keep)
+
+    def test_title_languages_one_work(self):
+        keep = self._lion()
+        self.assertEqual(self.titles({"imdbid": "0110357"}, movie=True), keep, "1: ID findet DE+EN-Titel, kein Remake")
+        self.assertEqual(self.titles({"imdbid": "tt0110357"}, movie=True), keep, "IMDb mit und ohne tt")
+        self.assertEqual(self.titles({"q": "The Lion King 1994"}, movie=True), keep, "2: englischer Titel")
+        self.assertEqual(self.titles({"q": "Der König der Löwen 1994"}, movie=True), keep, "3: deutscher Titel")
+        self.assertEqual(self.titles({"q": "Der Koenig der Loewen 1994"}, movie=True), keep, "4: Umschrift ae/oe")
+        self.assertEqual(self.titles({"q": "The Lion King", "year": "1994"}, movie=True), keep, "year-Parameter")
+        self.assertEqual(self.titles({"q": "Der König der Löwen 1994"}), keep, "t=search mit Jahr")
+
+    def test_search_without_year(self):
+        self._lion()
+        self.add("Immer.wieder.Jim.S07E04.Friede.ohne.Worte.German.Dubbed")
+        self.add("Immer.wieder.Jim.S07E05.German.Dubbed")
+        self.add("suesse.rache.2026.german.dl.2160p.web.h265-sauerkraut")
+        self.assertEqual(self.titles({"q": "According to Jim"}),
+                         ["Immer.wieder.Jim.S07E04.Friede.ohne.Worte.German.Dubbed", "Immer.wieder.Jim.S07E05.German.Dubbed"],
+                         "eindeutig bei TMDB -> übersetzt")
+        self.assertEqual(self.titles({"q": "revenge"}), [], "mehrdeutig (3 Filme 'Revenge') -> nicht raten")
+        self.assertEqual(self.titles({"q": "The Lion King"}),
+                         ["The.Lion.King.1994.German.DL.1080p.BluRay.x264-GRP", "The.Lion.King.2019.German.1080p.WEB.h264-GRP"],
+                         "mehrdeutig (1994+2019): nur wörtlich, keine Übersetzung")
+        self.assertEqual(self.titles({"q": "According to Jim S07E04"}),
+                         ["Immer.wieder.Jim.S07E04.Friede.ohne.Worte.German.Dubbed"], "Titel + SxxEyy -> Serie mit Filter")
+
+    def test_tvdb_and_date_episodes(self):
+        self.add("Immer.wieder.Jim.S07E04.Friede.ohne.Worte.German.Dubbed")
+        self.add("According.to.Jim.S07E04.German.DL.720p.WEB.h264")
+        self.add("According.to.Jim.S07E05.German.DL.720p.WEB.h264")
+        self.assertEqual(self.titles({"tvdbid": "75926", "season": "7", "ep": "4"}, tv=True),
+                         ["According.to.Jim.S07E04.German.DL.720p.WEB.h264",
+                          "Immer.wieder.Jim.S07E04.Friede.ohne.Worte.German.Dubbed"], "10: DE- und EN-Serientitel")
+        self.add("Late.Night.Show.2026.12.24.German.720p.WEB.h264")
+        self.add("Late.Night.Show.2026.12.23.German.720p.WEB.h264")
+        self.assertEqual(self.titles({"q": "Late Night Show", "season": "2026", "ep": "12/24"}, tv=True),
+                         ["Late.Night.Show.2026.12.24.German.720p.WEB.h264"], "Datums-Serie season=YYYY&ep=MM/DD")
+
+    def test_title_variants(self):
+        self.add("Tom.und.Jerry.Der.Film.2021.German.720p")
+        self.add("Tom.and.Jerry.2021.German.DL.1080p")
+        self.assertEqual(len(self.titles({"q": "Tom & Jerry 2021"}, movie=True)), 2, "& -> und / and")
+        v = self.normalize.title_variants("Blue Michael")
+        self.assertEqual(v, ["Blue Michael"], "ae/ue nie zu Umlauten zurück")
+
+    def test_language_attributes(self):
+        L = self.normalize.languages
+        self.assertEqual(L("Film.2020.1080p.WEB-DL.x264-GRP"), ([], []), "6: WEB-DL ist kein Dual Language")
+        self.assertEqual(L("Film.2020.German.Subbed.1080p.WEB.x264-GRP"), ([], ["German"]), "8: nur Untertitel")
+        self.assertEqual(L("Criminal.Minds.S06E17.german.sub.HDTV.XviD"), ([], ["German"]))
+        self.assertEqual(L("Film.2020.German.DL.1080p.WEB.x264-GRP"), (["German"], []), "9: zweite Sprache ohne Beleg weg")
+        self.assertEqual(L("Film.2020.German.DL.Subbed.1080p"), (["German"], ["German"]))
+        self.assertEqual(L("Cry.Wolf.German.2005.720p.BluRay"), (["German"], []), "Sprache VOR dem Jahr zählt")
+        self.add("Film.2020.German.Subbed.1080p.WEB.x264-GRP")
+        rows = self.api.search({"q": "Film 2020"})[0]
+        xml = self.api.rss_xml(rows, 1, 0, "http://x", "")
+        self.assertIn('name="subs" value="German"', xml)
+        self.assertNotIn('name="language"', xml)
+
+    def test_caps_lists_year(self):
+        self.assertIn('supportedParams="q,imdbid,tmdbid,year"', self.api.caps_xml())
 
     # ---------- Folgen ----------
     def test_episode_parsing(self):

@@ -149,7 +149,60 @@ def release_like(s):
 
 
 def is_german(*texts):
+    """Release (Titel oder Dateiname) trägt einen deutschen Sprach-Tag.
+
+    Bewusst im GANZEN Namen gesucht, nicht erst nach Titel+Jahr: ältere Szene-Releases setzen
+    die Sprache VOR das Jahr ("Cry.Wolf.German.2005.720p…") – gemessen 3,4 % des Bestands.
+    Dafür rutscht ein Titel wie "The.Good.German.2006" durch (strukturell nicht unterscheidbar)."""
     return any(GERMAN_RE.search(t) for t in texts if t)
+
+
+AUDIO_DE_RE = re.compile(r"(?<![a-z0-9])(?:german|deutsch|dubbed)(?![a-z0-9])", re.I)
+# "German.Subbed", "german sub", "GER.SUBS", "Untertitel": deutsche Untertitel, NICHT deutsches Audio
+SUBS_DE_RE = re.compile(r"(?<![a-z0-9])(?:german|deutsch|ger)[ ._-]?(?:sub(?:bed|s)?|untertitel)(?![a-z0-9])", re.I)
+SUBBED_RE = re.compile(r"(?<![a-z0-9])(?:subbed|subs)(?![a-z0-9])", re.I)  # nicht "Sub" (Sub.Zero)
+# eigener DL-Tag (Dual Language) – "WEB-DL"/"WEB.DL" ist eine Quelle, kein Sprach-Tag
+DL_RE = re.compile(r"(?<![a-z0-9])(?<!web[ ._-])(?:dl|dual)(?![a-z0-9])", re.I)
+
+
+def languages(title):
+    """-> (audio, untertitel) als Listen von Sprachnamen für newznab:attr language/subs.
+    Nur Belegtes: "German.Subbed" = Untertitel; DL = Deutsch + eine zweite Sprache, die wir
+    nicht kennen (darum NICHT als Englisch ausgegeben); ohne Tag = unbekannt (leer)."""
+    audio, subs = [], []
+    subbed = SUBS_DE_RE.search(title) or (AUDIO_DE_RE.search(title) and SUBBED_RE.search(title))
+    if subbed:
+        subs.append("German")
+        # "German.DL.Subbed": DL bzw. Dubbed belegen trotzdem deutsches Audio
+        if DL_RE.search(title) or re.search(r"(?<![a-z0-9])dubbed(?![a-z0-9])", title, re.I):
+            audio.append("German")
+    elif AUDIO_DE_RE.search(title):
+        audio.append("German")
+    return audio, subs
+
+
+_UML_PLAIN = str.maketrans({"ä": "a", "ö": "o", "ü": "u", "Ä": "A", "Ö": "O", "Ü": "U"})
+_AND_RE = re.compile(r"\s*&\s*|(?<![a-z0-9])(?:und|and)(?![a-z0-9])", re.I)
+
+
+def title_variants(t):
+    """Suchvarianten eines Titels: "König der Löwen" findet auch "Konig.der.Lowen"
+    (ä->ae macht compact() ohnehin); "Tom & Jerry" auch "Tom.und.Jerry"/"Tom.and.Jerry".
+    Nie ae->ä zurückwandeln (sonst "Blue"->"Blü", "Michael"->"Michäl")."""
+    out = [t]
+    if re.search(r"[äöüÄÖÜ]", t):
+        out.append(t.translate(_UML_PLAIN))
+    for v in list(out):
+        if _AND_RE.search(v):
+            for w in (" und ", " and ", " "):
+                out.append(_AND_RE.sub(w, v))
+    seen, res = set(), []
+    for v in out:
+        k = re.sub(r"\s+", " ", v).strip().lower()
+        if k and k not in seen:
+            seen.add(k)
+            res.append(re.sub(r"\s+", " ", v).strip())
+    return res
 
 
 def episode_info(title):
