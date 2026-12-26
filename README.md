@@ -16,7 +16,7 @@ NNTP-Provider A/B ──XOVER/HEAD/STAT/BODY──▶ scan · backfill · deobfu
 
 ## Funktionen
 
-- **Scan und Backfill über mehrere Provider:** Artikelnummern sind je Provider verschieden, deshalb hat jeder Server eigenen Fortschritt. Der Backfill teilt Gruppen zeitlich zwischen den Servern auf (`--split`, `--share`), Übergänge laufen über das Posting-Datum. Abbrüche werden wiederholt, gescheiterte Abschnitte bekommen einen zweiten Durchgang.
+- **Scan und Backfill über mehrere Provider:** Artikelnummern sind je Provider verschieden, deshalb hat jeder Server eigenen Fortschritt. Der Backfill teilt Gruppen zeitlich zwischen den Servern auf (`--split`, `--share`), Übergänge laufen über das Posting-Datum. Jede Gruppe wird von neu nach alt gelesen, aktuelle Releases sind also zuerst da. Abbrüche werden wiederholt, gescheiterte Abschnitte bekommen einen zweiten Durchgang.
 - **Deutsch-Filter** mit Wortgrenzen, Kategorien Filme 2000 und TV 5000 (SD/HD/UHD), Folgen `S01E02`, Mehrfachfolgen und Folgen ohne Staffel (`E03`).
 - **Suche** über FTS5 mit Trigram (Teilwort-Suche), ID-Suche (`imdbid`/`tvdbid`/`tmdbid`) und Übersetzung von Freitext über TMDB: Ein englischer Titel findet auch das deutsche Release.
 - **Qualität:** Bruchstücke werden ausgeblendet (Vollständigkeit, Mindestgröße). Prune entfernt Releases, die bei allen Providern weg sind, und eine Verfügbarkeitsprüfung per `STAT`-Stichproben blendet Releases aus, die durch Takedowns kaputt sind.
@@ -30,9 +30,11 @@ NNTP-Provider A/B ──XOVER/HEAD/STAT/BODY──▶ scan · backfill · deobfu
 | `api` | `python -m indexer.api` | Newznab-API (`t=caps`, `search`, `tvsearch`, `movie`, `get`) |
 | `proxy` | `python -m indexer.proxy` | Aggregator über eigene DB + `PROXY_UPSTREAMS` |
 | `status` | `python -m indexer.status` | Dashboard, Backfill-Aufträge |
-| `scheduler` | `python -m indexer.scheduler` | Nacht-Lauf (`NIGHTLY_AT`) und Dashboard-Aufträge |
+| `scheduler` | `python -m indexer.scheduler` | Nacht-Lauf (`NIGHTLY_AT`), Zwischen-Scan (`SCAN_INTERVAL_MIN`) und Dashboard-Aufträge |
 
 Der Nacht-Lauf macht Scan → Deobfuskation → Tiefen-Portion → Prune → Verfügbarkeit. Läuft gerade ein Backfill, scannt er trotzdem die neuen Releases und holt den Rest nach, sobald der Backfill fertig ist.
+
+Mit `SCAN_INTERVAL_MIN=60` holt ein Zwischen-Scan zusätzlich jede Stunde die neuen Artikel, auch während eines Backfills. Er nutzt höchstens `SCAN_INTERVAL_CONNECTIONS` Verbindungen, damit für Streams genug übrig bleibt.
 
 ## Installation
 
@@ -56,6 +58,7 @@ TMDB_API_KEY  TMDB_ALT_COUNTRIES(DE,AT,CH,US,GB)               ID-Suche und Übe
 PROXY_UPSTREAMS = name|https://basis-url|key;…                 nur im proxy-Dienst
 AVAIL_SAMPLES(5)  AVAIL_HIDE_MISSING(2)  AVAIL_RECHECK_DAYS(3)  Verfügbarkeitsprüfung
 NIGHTLY_AT(03:00)  TZ(Europe/Berlin)
+SCAN_INTERVAL_MIN(0 = aus)  SCAN_INTERVAL_CONNECTIONS(10)      Zwischen-Scan
 ```
 
 ## In Sonarr / Radarr / Prowlarr / AIOStreams

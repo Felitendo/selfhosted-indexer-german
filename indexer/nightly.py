@@ -1,10 +1,11 @@
 """Nightly: Scan → Deobfuskation → Tiefen-Portion → Prune → Verfügbarkeit.
 Jeder Lauf wird in `runs` protokolliert (Dashboard).
 
-Zwei Sperren:
+Drei Sperren:
 - scan.lock    – nur ein Nacht-Lauf gleichzeitig.
 - nightly.lock – „schwere“ Arbeit: Backfill, Tiefen-Portion, Prune, Reset. Ein Backfill hält sie
                  oft stundenlang.
+- live.lock    – Scan neuer Artikel (Nacht-Lauf und Zwischen-Scan) gegen alles, was aufräumt.
 Der Scan neuer Releases fügt nur hinzu und läuft daher auch während eines Backfills. Alles,
 was Releases löscht oder umbenennt (Deobfuskation, Prune, Verfügbarkeit) oder bf_done
 braucht (Tiefe), wartet auf nightly.lock – höchstens NIGHTLY_WAIT_HOURS.
@@ -60,11 +61,25 @@ def run():
         return rc
 
 
+def scan_new():
+    """Zwischen-Scan: nur neue Artikel holen, auch neben einem Backfill.
+    -> False, wenn gerade der Nacht-Lauf scannt oder aufräumt (dann übersprungen)."""
+    with open(_lock_path("live.lock"), "w") as live:
+        if not _try_lock(live):
+            log.info("Zwischen-Scan übersprungen: der Nacht-Lauf scannt oder räumt gerade auf")
+            return False
+        log.info("=== Zwischen-Scan ===")
+        scan.run(connections=config.SCAN_INTERVAL_CONNECTIONS)
+        return True
+
+
 def _steps():
     """Die Schritte des Nacht-Laufs. -> (Rückgabecode, Kurzinfo fürs Dashboard)"""
     log.info("=== Nightly: Scan ===")
     try:
-        scan.run()
+        with open(_lock_path("live.lock"), "w") as live:
+            fcntl.flock(live, fcntl.LOCK_EX)  # ein laufender Zwischen-Scan endet zuerst
+            scan.run()
     except scan.ServerUnavailable as e:
         log.error("%s – Rest wird übersprungen", e)
         return 1, f"Scan fehlgeschlagen: {e}"
@@ -83,7 +98,9 @@ def _steps():
                 _sleep(WAIT_POLL)
             waited = time.time() - t_wait
             log.info("Backfill fertig nach %.0f min Wartezeit – weiter", waited / 60)
-        rc, info = _heavy_steps()
+        with open(_lock_path("live.lock"), "w") as live:
+            fcntl.flock(live, fcntl.LOCK_EX)  # kein Zwischen-Scan, solange Releases gelöscht werden
+            rc, info = _heavy_steps()
         if waited:
             info = f"{info}; {waited / 60:.0f} min auf Backfill gewartet"
         return rc, info

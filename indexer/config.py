@@ -120,6 +120,10 @@ MIN_COMPLETE = _int("MIN_COMPLETE_PCT", 90) / 100  # nur Releases ab x % Vollst�
 MIN_SIZE_MB = _int("MIN_SIZE_MB", 50)
 
 NIGHTLY_AT = os.environ.get("NIGHTLY_AT", "03:00")
+# Zwischen-Scan: alle X Minuten nur neue Artikel holen (0 = aus, dann scannt nur der Nacht-Lauf).
+# Er läuft auch neben Backfill und Streaming, deshalb mit weniger Verbindungen.
+SCAN_INTERVAL_MIN = _int("SCAN_INTERVAL_MIN", 0)
+SCAN_INTERVAL_CONNECTIONS = min(_int("SCAN_INTERVAL_CONNECTIONS", 10), SCAN_CONNECTIONS)
 # Läuft beim Nacht-Lauf ein Backfill: neue Releases werden trotzdem gescannt; der Rest
 # (Deobfuskation, Tiefe, Prune, Verfügbarkeit) wartet bis zu so viele Stunden auf dessen Ende.
 NIGHTLY_WAIT_HOURS = float(os.environ.get("NIGHTLY_WAIT_HOURS", "12"))

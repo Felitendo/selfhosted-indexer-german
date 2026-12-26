@@ -242,6 +242,32 @@ class MultiServer(unittest.TestCase):
         floors = dict(self.sql("SELECT grp, srv FROM deep_floor"))
         self.assertEqual(set(floors.values()), {p2key}, "Nacht-Lauf setzt auf dem Zweitserver unten fort")
 
+    def test_backfill_newest_first(self):
+        self.scan.run()
+        order, orig = [], self.backfill._scan_task
+        def spy(conn, nntp, srv, grp, start, end, tag):
+            order.append((srv["primary"], start))
+            return orig(conn, nntp, srv, grp, start, end, tag)
+        self.backfill._scan_task = spy
+        c = sqlite3.connect(self.db_path)  # schon erledigter Block mittendrin -> zwei offene Bereiche
+        c.execute("INSERT INTO bf_done(k) VALUES('alt.binaries.g1:1024')")
+        c.commit(); c.close()
+        self.env_connections(1)
+        self.backfill.run(days=2, groups=["alt.binaries.g1"], split=True, share=0.5, chunk=4)
+        for primary in (True, False):
+            got = [s for p, s in order if p is primary]
+            self.assertTrue(len(got) >= 3, order)
+            self.assertEqual(got, sorted(got, reverse=True), "neueste Artikel zuerst")
+        self.assertEqual(sorted(set(range(N)) - set(self.ids("alt.binaries.g1"))), list(range(24, 28)),
+                         "sonst lückenlos (24 bis 27 galten schon als erledigt)")
+
+    def env_connections(self, n):
+        """Ein Worker je Server, damit die Reihenfolge eindeutig ist."""
+        old = self.config.SCAN_CONNECTIONS, self.config.NNTP2_CONNECTIONS
+        self.config.SCAN_CONNECTIONS = self.config.NNTP2_CONNECTIONS = n
+        self.addCleanup(lambda: (setattr(self.config, "SCAN_CONNECTIONS", old[0]),
+                                 setattr(self.config, "NNTP2_CONNECTIONS", old[1])))
+
     def test_share_one_moves_all_open_work_to_secondary(self):
         """Wie live: Primär hat einen Teil erledigt, dann 'alles Offene + weiter zurück' auf den Zweitserver."""
         self.scan.run()
@@ -412,6 +438,47 @@ class MultiServer(unittest.TestCase):
         self.assertEqual(self.nightly.run(), 0)
         self.assertEqual(heavy_calls, [1])
         self.assertIn("auf Backfill gewartet", self.sql("SELECT info FROM runs WHERE job='nightly'")[0][0])
+
+    # ---------- Zwischen-Scan ----------
+    def test_interval_scan_runs_beside_backfill(self):
+        self._hold("nightly.lock")  # „Backfill läuft“
+        self.assertTrue(self.nightly.scan_new())
+        self.assertEqual(len(self.sql("SELECT grp FROM state")), len(GROUPS), "neue Artikel geholt")
+
+    def test_interval_scan_skipped_during_cleanup(self):
+        seen = []
+        self.nightly._heavy_steps = lambda: seen.append(self.nightly.scan_new()) or (0, "x")
+        self.assertEqual(self.nightly.run(), 0)
+        self.assertEqual(seen, [False], "kein Scan, solange Releases gelöscht werden")
+        self.assertTrue(self.nightly.scan_new(), "danach wieder")
+
+    def test_interval_scan_uses_fewer_connections(self):
+        self.env(SCAN_CONNECTIONS="2", SCAN_INTERVAL_CONNECTIONS="1")
+        self.addCleanup(os.environ.pop, "SCAN_INTERVAL_CONNECTIONS", None)
+        used = []
+        self.scan.run = lambda connections=None: used.append(connections)
+        self.nightly.scan_new()
+        self.env(SCAN_CONNECTIONS="2", SCAN_INTERVAL_CONNECTIONS="50")
+        self.assertEqual((used, self.config.SCAN_INTERVAL_CONNECTIONS), ([1], 2), "nie mehr als SCAN_CONNECTIONS")
+
+    def test_interval_loop_survives_errors_and_keeps_pace(self):
+        from indexer import scheduler
+        importlib.reload(scheduler)
+        self.config.SCAN_INTERVAL_MIN = 60
+        calls, waits = [], []
+        def scan_new():
+            calls.append(1)
+            if len(calls) == 1:
+                raise self.scan.ServerUnavailable("weg")
+        self.nightly.scan_new = scan_new
+        class Stop:
+            def is_set(self):
+                return len(calls) >= 3
+            def wait(self, s):
+                waits.append(s)
+        scheduler.scan_loop(Stop())
+        self.assertEqual(len(calls), 3, "läuft nach einem Fehler weiter")
+        self.assertTrue(all(3590 < w <= 3600 for w in waits), waits)
 
     def test_runs_of_other_kind_not_closed(self):
         self.scan.run()

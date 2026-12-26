@@ -317,14 +317,14 @@ def _worker(todo, backfill, stop):
         conn.close()
 
 
-def run(groups=None, backfill=None):
+def run(groups=None, backfill=None, connections=None):
     db.connect().close()  # Schema sicherstellen
     groups = groups or config.groups()
     todo = queue.Queue()
     for g in groups:
         todo.put(g)
     stop = threading.Event()
-    workers = max(1, min(config.SCAN_CONNECTIONS, len(groups)))
+    workers = max(1, min(connections or config.SCAN_CONNECTIONS, len(groups)))
     log.info("Scan: %d Gruppen, %d parallele Verbindungen", len(groups), workers)
     with ThreadPoolExecutor(workers, thread_name_prefix="scan") as ex:
         futures = [ex.submit(_worker, todo, backfill, stop) for _ in range(workers)]

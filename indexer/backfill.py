@@ -361,11 +361,8 @@ def _execute(tasks, workers_for, prefix):
 
 
 def _chunks(srv, grp, lo, hi):
-    out, pos = [], lo
-    while pos <= hi:
-        out.append((srv, grp, pos, min(pos + CHUNK - 1, hi)))
-        pos += CHUNK
-    return out
+    """[lo, hi] in Aufgaben teilen, neueste zuerst: aktuelle Releases sind früh auffindbar."""
+    return [(srv, grp, pos, min(pos + CHUNK - 1, hi)) for pos in reversed(range(lo, hi + 1, CHUNK))]
 
 
 def _primary_upper(conn, grp):
@@ -453,7 +450,7 @@ def _split_by_time(conns, conn, grp, p_start, p_upper, sec, share=None):
     if s_lo is None or s_hi <= s_lo:
         return None
     p_tasks = []
-    for a, b in uncovered(done_intervals(conn, p, grp), split_at, p_upper):
+    for a, b in reversed(uncovered(done_intervals(conn, p, grp), split_at, p_upper)):
         p_tasks += _chunks(p, grp, a, b)
     log.info("%s: zeitlich geteilt bei %s – %s %d..%d (älterer Teil), %s %d..%d (neuerer Teil, nur Offenes)",
              grp, _fmt_day(d_split), sec["name"], s_lo, s_hi, p["name"], split_at, p_upper)

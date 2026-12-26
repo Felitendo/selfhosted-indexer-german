@@ -15,8 +15,10 @@ def main():
     if "--yes" not in sys.argv:
         raise SystemExit("Sicherheitsabfrage: mit --yes aufrufen")
     lock_path = os.path.join(os.path.dirname(config.DB_PATH) or ".", "nightly.lock")
-    with open(lock_path, "w") as lock:
+    live_path = os.path.join(os.path.dirname(config.DB_PATH) or ".", "live.lock")
+    with open(lock_path, "w") as lock, open(live_path, "w") as live:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(live, fcntl.LOCK_EX)  # auch kein Scan neuer Artikel nebenher
         conn = db.connect()
         with conn:
             conn.execute("DELETE FROM articles")
