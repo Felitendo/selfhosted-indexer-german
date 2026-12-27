@@ -270,6 +270,26 @@ def run_end(run_id, ok, info=""):
         c.close()
 
 
+def is_damaged(e):
+    """Meldet SQLite mit dieser Ausnahme eine beschädigte Datei (nicht nur eine Sperre)?"""
+    return isinstance(e, sqlite3.DatabaseError) and ("malformed" in str(e) or "not a database" in str(e))
+
+
+def damage():
+    """Struktur der DB prüfen (wenige Sekunden). -> None = in Ordnung, sonst die erste Meldung."""
+    try:
+        c = connect(migrate=False)
+        try:
+            msg = c.execute("PRAGMA quick_check(1)").fetchone()[0]
+        finally:
+            c.close()
+    except sqlite3.DatabaseError as e:
+        if not is_damaged(e):
+            raise
+        return str(e)
+    return None if msg == "ok" else " ".join(msg.split())[:200]
+
+
 def has_fts(conn):
     return conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='releases_fts'"

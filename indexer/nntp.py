@@ -152,14 +152,17 @@ class NNTP:
             self._resp()
         except Exception:
             pass
-        try:
-            self.sock.close()
-        except Exception:
-            pass
+        for x in (self.f, self.sock):  # makefile() hält den Socket sonst offen (CLOSE-WAIT)
+            try:
+                x.close()
+            except Exception:
+                pass
 
 
 def connect_from_config(gzip=False):
     """Verbindung zum PRIMÄREN Server (wie bisher)."""
+    from . import config
+
     return connect_server(
         dict(host=config.NNTP_HOST, port=config.NNTP_PORT, user=config.NNTP_USER,
              password=config.NNTP_PASS, ssl=config.NNTP_SSL),

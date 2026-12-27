@@ -6,7 +6,7 @@ Kein Docker-Zugriff nötig. Hält ein anderer Backfill oder der Nacht-Lauf die S
 bleibt der Auftrag "wartet". Abbrechen: Status "abbrechen" -> SIGTERM an den Prozess
 (Fortschritt liegt blockweise in bf_done, ein Neustart setzt fort).
 
-Parameter (geprüft): server (Name aus config.servers(), z. B. "sekundär"), days (1..730),
+Parameter (geprüft): server (Name aus config.servers(), z. B. "sekundär"), days (1..MAX_DAYS),
 groups (Teilmenge der konfigurierten Gruppen), connections (1..MAX_CONNECTIONS).
 Zweitserver: --split --share 1.0 (übernimmt alles Offene im Zeitraum, umgerechnet übers
 Datum); Primärserver: nur primär.
@@ -20,11 +20,11 @@ import subprocess
 import sys
 import time
 
-from . import config, db
+from . import backfill, config, db
 
 log = logging.getLogger("jobs")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MAX_DAYS = 730
+MAX_DAYS = 6000  # so weit reicht die Retention großer Provider
 MAX_CONNECTIONS = 30
 
 
@@ -129,6 +129,8 @@ def run_next(poll=5):
         rc = proc.returncode
         status = "abgebrochen" if cancelled else ("fertig" if rc == 0 else "fehler")
         info = "abgebrochen – Neustart setzt fort" if cancelled else ("ok" if rc == 0 else f"Rückgabecode {rc} – Log des Schedulers prüfen")
+        if rc == backfill.EXIT_DAMAGED:
+            info = "Datenbank beschädigt, siehe Log des Schedulers"
         c.execute("UPDATE jobs SET status=?, finished=?, info=? WHERE id=?", (status, int(time.time()), info, jid))
         c.commit()
         log.info("Auftrag %d: %s (%s)", jid, status, info)

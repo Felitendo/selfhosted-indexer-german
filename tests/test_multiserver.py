@@ -439,7 +439,90 @@ class MultiServer(unittest.TestCase):
         self.assertEqual(heavy_calls, [1])
         self.assertIn("auf Backfill gewartet", self.sql("SELECT info FROM runs WHERE job='nightly'")[0][0])
 
+    # ---------- Beschädigte Datenbank ----------
+    def _process_raises(self, exc):
+        orig = self.scan.Scanner.process
+        def boom(this, grp, rows):
+            raise exc
+        self.scan.Scanner.process = boom
+        self.addCleanup(setattr, self.scan.Scanner, "process", orig)
+
+    def test_backfill_stops_at_once_on_damaged_db(self):
+        self.scan.run()
+        self._process_raises(sqlite3.DatabaseError("database disk image is malformed"))
+        with self.assertLogs("backfill", "ERROR") as logs, self.assertRaises(SystemExit) as e:
+            self.backfill.run(days=2, groups=["alt.binaries.g1"], workers=1, chunk=4)
+        self.assertEqual(e.exception.code, self.backfill.EXIT_DAMAGED)
+        self.assertIn("Worker abgestürzt bei ('alt.binaries.g1'", logs.output[0], "sofort und mit Abschnitt gemeldet")
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM bf_done")[0][0], 0, "kein weiterer Abschnitt")
+        ok, info = self.sql("SELECT ok, info FROM runs WHERE job='backfill'")[0]
+        self.assertEqual(ok, 0)
+        self.assertIn("Datenbank beschädigt", info)
+
+    def test_other_crash_keeps_remaining_workers(self):
+        self.scan.run()
+        orig, hit = self.scan.Scanner.process, []
+        def once(this, grp, rows):
+            if not hit:
+                hit.append(1)
+                raise ValueError("unerwartet")
+            return orig(this, grp, rows)
+        self.scan.Scanner.process = once
+        self.addCleanup(setattr, self.scan.Scanner, "process", orig)
+        with self.assertRaises(self.scan.ServerUnavailable):
+            self.backfill.run(days=2, groups=["alt.binaries.g1"], chunk=8)
+        self.assertEqual(self.ids("alt.binaries.g1"), list(range(N)), "Abschnitt im zweiten Durchgang nachgeholt")
+
+    def test_scan_raises_on_damaged_db(self):
+        self._process_raises(sqlite3.DatabaseError("database disk image is malformed"))
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.scan.run()
+
+    def test_damage_found_before_nightly_and_backfill(self):
+        self.scan.run()
+        self.assertIsNone(self.db.damage())
+        c = sqlite3.connect(self.db_path)
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        root, size = c.execute("SELECT rootpage FROM sqlite_master WHERE name='sqlite_autoindex_articles_1'").fetchone()[0], \
+            c.execute("PRAGMA page_size").fetchone()[0]
+        c.close()
+        with open(self.db_path, "r+b") as f:
+            f.seek((root - 1) * size + 8)
+            f.write(b"\xff" * 200)
+        self.assertTrue(self.db.damage())
+        before = self.sql("SELECT grp, last_article, updated FROM state")
+        self.assertEqual(self.nightly.run(), 1)
+        self.assertIn("Datenbank beschädigt", self.sql("SELECT info FROM runs WHERE job='nightly'")[0][0])
+        self.assertEqual(self.sql("SELECT grp, last_article, updated FROM state"), before, "nichts gescannt")
+        with self.assertRaises(SystemExit) as e:
+            self.backfill.run(days=2)
+        self.assertEqual(e.exception.code, self.backfill.EXIT_DAMAGED)
+
+    # ---------- kleine Fixes ----------
+    def test_quit_closes_socket_and_groups_command_works(self):
+        import contextlib, io, sys
+        from unittest import mock
+        from indexer import groups
+        importlib.reload(groups)
+        n = self.scan.connect_to(self.config.primary())
+        n.quit()
+        self.assertEqual(n.sock.fileno(), -1, "Socket wirklich zu")
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["groups"]), contextlib.redirect_stdout(out):
+            groups.main()
+        self.assertIn("2/2 Gruppen vorhanden", out.getvalue())
+
     # ---------- Zwischen-Scan ----------
+    def test_scan_time_budget_resumes_next_time(self):
+        self.scan.run()
+        last = dict(self.sql("SELECT grp, last_article FROM state"))
+        c = sqlite3.connect(self.db_path)
+        c.execute("UPDATE state SET last_article=last_article-8"); c.commit(); c.close()
+        self.scan.run(max_seconds=1e-9)
+        self.assertEqual({g: n + 8 for g, n in self.sql("SELECT grp, last_article FROM state")}, last, "Zeit um: kein Block")
+        self.scan.run(max_seconds=60)
+        self.assertEqual(dict(self.sql("SELECT grp, last_article FROM state")), last, "Rest nachgeholt")
+
     def test_interval_scan_runs_beside_backfill(self):
         self._hold("nightly.lock")  # „Backfill läuft“
         self.assertTrue(self.nightly.scan_new())
@@ -456,7 +539,7 @@ class MultiServer(unittest.TestCase):
         self.env(SCAN_CONNECTIONS="2", SCAN_INTERVAL_CONNECTIONS="1")
         self.addCleanup(os.environ.pop, "SCAN_INTERVAL_CONNECTIONS", None)
         used = []
-        self.scan.run = lambda connections=None: used.append(connections)
+        self.scan.run = lambda connections=None, max_seconds=None: used.append(connections)
         self.nightly.scan_new()
         self.env(SCAN_CONNECTIONS="2", SCAN_INTERVAL_CONNECTIONS="50")
         self.assertEqual((used, self.config.SCAN_INTERVAL_CONNECTIONS), ([1], 2), "nie mehr als SCAN_CONNECTIONS")

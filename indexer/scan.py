@@ -179,7 +179,7 @@ class Scanner:
             )
         return hits, new
 
-    def scan_group(self, grp, backfill=None):
+    def scan_group(self, grp, backfill=None, deadline=None):
         backfill = config.BACKFILL_ARTICLES if backfill is None else backfill
         try:
             count, first, last = self.nntp.group(grp)
@@ -203,6 +203,9 @@ class Scanner:
         total_hits = total_new = 0
         t0 = time.time()
         while start <= end:
+            if deadline and time.monotonic() >= deadline:
+                log.info("%s: Zeitbudget erreicht, %d Artikel folgen beim nächsten Scan", grp, end - start + 1)
+                break
             stop = min(start + config.XOVER_BLOCK - 1, end)
             rows = self.nntp.xover(start, stop)
             # Schreib-Lock nur für die (kurze) Verarbeitung, nicht während XOVER.
@@ -285,7 +288,7 @@ def _connect():
     raise ServerUnavailable(f"Kein NNTP-Server erreichbar – letzter Fehler: {last}")
 
 
-def _worker(todo, backfill, stop):
+def _worker(todo, backfill, stop, deadline=None):
     """Ein Worker = eine NNTP- + eine DB-Verbindung; arbeitet Gruppen aus der Queue ab."""
     conn = db.connect(autocommit=True)
     nntp = None
@@ -300,7 +303,7 @@ def _worker(todo, backfill, stop):
                 try:
                     if nntp is None:
                         nntp = connect_to(srv)
-                    Scanner(conn, nntp).scan_group(grp, backfill)
+                    Scanner(conn, nntp).scan_group(grp, backfill, deadline)
                     break
                 except (OSError, ConnectionError, NNTPError, zlib.error) as e:
                     # Fortschritt ist pro Block committed -> nach Reconnect geht's am State weiter
@@ -311,13 +314,21 @@ def _worker(todo, backfill, stop):
     except ServerUnavailable:
         stop.set()
         raise
+    except Exception as e:  # sofort melden, nicht erst wenn alle anderen fertig sind
+        log.error("Scan-Worker abgestürzt: %r", e)
+        if db.is_damaged(e):
+            stop.set()
+        raise
     finally:
         if nntp:
             nntp.quit()
         conn.close()
 
 
-def run(groups=None, backfill=None, connections=None):
+def run(groups=None, backfill=None, connections=None, max_seconds=None):
+    """max_seconds: danach keinen neuen Block mehr beginnen, der Rest folgt beim nächsten Scan.
+    So hält eine Gruppe, bei der der Provider sehr langsam antwortet, die anderen nicht auf."""
+    deadline = time.monotonic() + max_seconds if max_seconds else None
     db.connect().close()  # Schema sicherstellen
     groups = groups or config.groups()
     todo = queue.Queue()
@@ -327,9 +338,9 @@ def run(groups=None, backfill=None, connections=None):
     workers = max(1, min(connections or config.SCAN_CONNECTIONS, len(groups)))
     log.info("Scan: %d Gruppen, %d parallele Verbindungen", len(groups), workers)
     with ThreadPoolExecutor(workers, thread_name_prefix="scan") as ex:
-        futures = [ex.submit(_worker, todo, backfill, stop) for _ in range(workers)]
+        futures = [ex.submit(_worker, todo, backfill, stop, deadline) for _ in range(workers)]
     for f in futures:
-        if isinstance(f.exception(), ServerUnavailable):
+        if isinstance(f.exception(), ServerUnavailable) or db.is_damaged(f.exception()):
             raise f.exception()
         if f.exception():
             log.error("Worker-Fehler: %r", f.exception())

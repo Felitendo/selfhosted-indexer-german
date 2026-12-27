@@ -69,12 +69,16 @@ def scan_new():
             log.info("Zwischen-Scan übersprungen: der Nacht-Lauf scannt oder räumt gerade auf")
             return False
         log.info("=== Zwischen-Scan ===")
-        scan.run(connections=config.SCAN_INTERVAL_CONNECTIONS)
+        scan.run(connections=config.SCAN_INTERVAL_CONNECTIONS, max_seconds=config.SCAN_INTERVAL_MIN * 60)
         return True
 
 
 def _steps():
     """Die Schritte des Nacht-Laufs. -> (Rückgabecode, Kurzinfo fürs Dashboard)"""
+    bad = db.damage()
+    if bad:
+        log.error("Datenbank beschädigt, Nacht-Lauf startet nicht: %s", bad)
+        return 1, f"Datenbank beschädigt: {bad}"
     log.info("=== Nightly: Scan ===")
     try:
         with open(_lock_path("live.lock"), "w") as live:

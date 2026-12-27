@@ -38,6 +38,8 @@ CHUNK = 250_000  # Artikel pro Aufgabe; innerhalb davon Blöcke à XOVER_BLOCK
 # Gesetzt durch SIGTERM (docker stop, Abbrechen im Dashboard): Worker hören nach dem
 # aktuellen Block auf, der Lauf wird als "abgebrochen" eingetragen.
 STOP = threading.Event()
+DAMAGED = threading.Event()  # ein Worker hat eine beschädigte DB gemeldet: alle hören auf
+EXIT_DAMAGED = 3             # Rückgabecode dafür (indexer.jobs)
 
 
 def _on_sigterm(signum, frame):
@@ -282,6 +284,7 @@ def _worker(srv, todo, stop, failed):
     conn = db.connect(autocommit=True)
     nntp = None
     tag = f"{threading.current_thread().name}@{srv['name']}"
+    task = None
     try:
         while not stop.is_set():
             try:
@@ -313,6 +316,14 @@ def _worker(srv, todo, stop, failed):
                 log.error("%s %s %d-%d: nach %d Versuchen zurückgestellt – zweiter Durchgang am Ende",
                           tag, grp, start, end, MAX_RETRIES)
                 failed.append((srv, grp, start, end))
+    except Exception as e:  # sofort melden, sonst fehlt der Worker unbemerkt bis zum Ende des Laufs
+        log.error("%s: Worker abgestürzt bei %s: %r", tag, task, e)
+        if task:
+            failed.append((srv, *task))
+        if db.is_damaged(e):
+            DAMAGED.set()
+            stop.set()
+        raise
     finally:
         if nntp:
             nntp.quit()
@@ -355,6 +366,9 @@ def _execute(tasks, workers_for, prefix):
         if not STOP.is_set():
             failed, crashed2 = _run_pool(failed, workers_for, prefix + "2")
             crashed = crashed or crashed2
+    if STOP.is_set():
+        log.warning("abgebrochen, %d Abschnitt(e) offen (Neustart setzt dort fort)", len(failed))
+        return False
     for srv, grp, s, e in failed:
         log.error("bleibt offen: %s %s %d-%d (Neustart setzt dort fort)", srv["name"], grp, s, e)
     return not failed and not crashed
@@ -553,6 +567,11 @@ def run(days=28, groups=None, workers=None, reset=False, chunk=None, split=False
         global CHUNK
         CHUNK = chunk
     STOP.clear()
+    DAMAGED.clear()
+    bad = db.damage()
+    if bad:
+        log.error("Datenbank beschädigt, Backfill startet nicht: %s", bad)
+        raise SystemExit(EXIT_DAMAGED)
     conn = db.connect()
     groups = groups or config.groups()
     primary = config.primary()
@@ -600,6 +619,10 @@ def run(days=28, groups=None, workers=None, reset=False, chunk=None, split=False
         t0 = time.time()
         run_id = db.run_start("backfill", close_stale=True)  # unter der Sperre: Altes ist sicher tot
         ok = _execute(tasks, lambda s: (workers or s["connections"]) if s["primary"] else s["connections"], "bf")
+        if DAMAGED.is_set():
+            log.error("Datenbank beschädigt, Backfill beendet")
+            db.run_end(run_id, False, "Datenbank beschädigt, Backfill beendet")
+            raise SystemExit(EXIT_DAMAGED)
         if STOP.is_set():
             db.run_end(run_id, False, "abgebrochen (Stopp-Signal) – Neustart setzt fort")
             bf_state("delete")

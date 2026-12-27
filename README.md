@@ -34,7 +34,9 @@ NNTP-Provider A/B ──XOVER/HEAD/STAT/BODY──▶ scan · backfill · deobfu
 
 Der Nacht-Lauf macht Scan → Deobfuskation → Tiefen-Portion → Prune → Verfügbarkeit. Läuft gerade ein Backfill, scannt er trotzdem die neuen Releases und holt den Rest nach, sobald der Backfill fertig ist.
 
-Mit `SCAN_INTERVAL_MIN=60` holt ein Zwischen-Scan zusätzlich jede Stunde die neuen Artikel, auch während eines Backfills. Er nutzt höchstens `SCAN_INTERVAL_CONNECTIONS` Verbindungen, damit für Streams genug übrig bleibt.
+Mit `SCAN_INTERVAL_MIN=60` holt ein Zwischen-Scan zusätzlich jede Stunde die neuen Artikel, auch während eines Backfills. Er nutzt höchstens `SCAN_INTERVAL_CONNECTIONS` Verbindungen, damit für Streams genug übrig bleibt. Ist nach Ablauf der Zeit eine Gruppe noch nicht fertig, folgt ihr Rest beim nächsten Scan.
+
+Vor jedem Nacht-Lauf und jedem Backfill wird die Struktur der Datenbank geprüft. Ist sie beschädigt, wird nichts mehr geschrieben und der Fehler steht im Dashboard unter den Läufen oder beim Auftrag.
 
 ## Installation
 
