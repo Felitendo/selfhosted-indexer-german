@@ -34,6 +34,19 @@ class Normalize(unittest.TestCase):
                 self.assertEqual(p["title"], title)
                 self.assertEqual(bool(p["title"]) and N.is_german(p["title"], p["filename"]), ger)
 
+    def test_multi_needs_no_other_language(self):
+        for title, ger in (
+            ("Minions.2015.MULTi.VFF.2160p.BluRay.AAC.5.1.HEVC-Meatball", False),
+            ("Der.Film.2020.MULTi.TRUEFRENCH.1080p", False),
+            ("Der.Film.2020.German.DL.MULTi.VFF.1080p", True),
+            ("Der.Film.2010.MULTi.COMPLETE.BLURAY-XY", True),
+            ("Der.Film.2009.DUAL.COMPLETE.BLURAY-XY", True),
+        ):
+            with self.subTest(title=title):
+                self.assertEqual(N.is_german(title), ger)
+        self.assertTrue(N.is_foreign("Minions.2015.MULTi.VFF.2160p"))
+        self.assertFalse(N.is_german("Der.Film.2020.MULTi.1080p", "der.film.french.r00"), "Dateiname nennt Französisch")
+
 
 if __name__ == "__main__":
     unittest.main()

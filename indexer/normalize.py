@@ -36,7 +36,8 @@ EXT_RE = re.compile(
 )
 SAMPLE_RE = re.compile(r"[.\-_ ](?:sample|proof)$", re.I)
 
-GERMAN_RE = re.compile(r"(?<![a-z0-9])(?:german|deutsch|dual|dubbed|multi)(?![a-z0-9])", re.I)
+GERMAN_RE = re.compile(r"(?<![a-z0-9])(?:german|deutsch|dubbed)(?![a-z0-9])", re.I)
+MULTI_RE = re.compile(r"(?<![a-z0-9])(?:dual|multi)(?![a-z0-9])", re.I)  # mehrsprachig, Sprache offen
 JUNK_RE = re.compile(r"[A-Za-z0-9+/=]{16,}")
 
 SEASON_RE = re.compile(r"(?<![a-z0-9])s(\d{1,2})(?:[ ._-]?e(\d{1,3}))?(?![0-9])", re.I)
@@ -153,8 +154,14 @@ def is_german(*texts):
 
     Bewusst im GANZEN Namen gesucht, nicht erst nach Titel+Jahr: ältere Szene-Releases setzen
     die Sprache VOR das Jahr ("Cry.Wolf.German.2005.720p…") – gemessen 3,4 % des Bestands.
-    Dafür rutscht ein Titel wie "The.Good.German.2006" durch (strukturell nicht unterscheidbar)."""
-    return any(GERMAN_RE.search(t) for t in texts if t)
+    Dafür rutscht ein Titel wie "The.Good.German.2006" durch (strukturell nicht unterscheidbar).
+
+    MULTi/DUAL allein zählt nur, solange keine andere Sprache genannt ist: "MULTi.VFF" ist
+    Französisch + Original (an den Tonspuren geprüft)."""
+    texts = [t for t in texts if t]
+    if any(GERMAN_RE.search(t) for t in texts):
+        return True
+    return any(MULTI_RE.search(t) for t in texts) and not any(FOREIGN_RE.search(t) for t in texts)
 
 
 # eindeutige Szene-Sprachtags anderer Sprachen (keine Wörter wie "dan", "fin", "nor", die in Titeln vorkommen)
