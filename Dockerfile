@@ -1,8 +1,9 @@
-FROM python:3.13-slim
+# Alpine statt Debian: SQLite vor 3.51.3 kann die Datenbank beschädigen, wenn viele Verbindungen
+# gleichzeitig schreiben (https://sqlite.org/wal.html, "WAL-reset bug"). Debian 13 hat noch 3.46.1.
+FROM python:3.13-alpine
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends tzdata \
- && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache tzdata \
+ && python -c "import sqlite3; assert sqlite3.sqlite_version_info >= (3, 51, 3), sqlite3.sqlite_version"
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
