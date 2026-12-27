@@ -308,3 +308,29 @@ CATEGORY_NAMES = {
     2000: "Movies", 2030: "Movies > SD", 2040: "Movies > HD", 2045: "Movies > UHD",
     5000: "TV", 5030: "TV > SD", 5040: "TV > HD", 5045: "TV > UHD",
 }
+
+
+# Vorsatz der Gruppe SunDry ("sundry-men.in.black.german.dl.2160p…"). Nur dieser: andere "wort-"-Anfänge
+# sind echte Titel ("mini-max", "mech-x4").
+GROUP_PREFIX = "sundry"
+GROUP_PREFIX_RE = re.compile(rf"^{GROUP_PREFIX}-(?=\w)", re.I)
+
+
+def reversed_names(title):
+    """Kompakte Formen eines Titels, wie sie in rückwärts geschriebenen Release-Namen stehen
+    ("llafelahw .2026.german…" = Whalefall). Umlaute einmal als Zeichen und einmal als ae/oe/ue
+    gedreht. Zu kurze Titel und Palindrome entfallen, sonst träfe das fremde Titel."""
+    fwd = compact(title)
+    return [n for n in dict.fromkeys((compact(title[::-1]), fwd[::-1])) if len(n) >= 3 and n != fwd]
+
+
+def display_title(title, reversed_re=None):
+    """Titel, wie ihn AIOStreams & Co. zuordnen können: ohne Gruppen-Vorsatz und Klammern von Boards und, wenn er auf
+    reversed_re (Name rückwärts + Jahr/Sprache/Staffel) passt, wieder vorwärts geschrieben."""
+    m = reversed_re.match(compact(title)) if reversed_re else None
+    if m:
+        name = m.group(m.lastindex)
+        end = next((i for i in range(1, len(title) + 1) if compact(title[:i]) == name), 0)
+        if end:
+            return ".".join(title[:end][::-1].split()) + "." + title[end:].lstrip(" ._-")
+    return GROUP_PREFIX_RE.sub("", title.strip("<> "))

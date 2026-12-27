@@ -225,6 +225,43 @@ class Features(unittest.TestCase):
         v = self.normalize.title_variants("Blue Michael")
         self.assertEqual(v, ["Blue Michael"], "ae/ue nie zu Umlauten zurück")
 
+    def test_reversed_names(self):
+        self.add("llafelahw .2026.german.dl.1080p.web.h264-wvf")
+        self.add("ennos eid dnu aralk 2026.GERMAN.DL.1080p.WEB.H264-MGE")
+        self.add("newöl red ginök red .1994.german.1080p.web.h264-wvf")
+        self.add("Live.2003.German.1080p.WEB.h264-GRP")
+        self.add("Anna.2019.German.1080p.WEB.h264-GRP")
+        whale = ["whalefall.2026.german.dl.1080p.web.h264-wvf"]
+        self.assertEqual(self.titles({"q": "Whalefall 2026"}), whale, "wieder vorwärts, Rest unverändert")
+        self.assertEqual(self.titles({"q": "Whalefall", "year": "2026"}, movie=True), whale)
+        self.assertEqual(self.titles({"q": "Whalefall"}), whale, "ohne Jahr")
+        self.assertEqual(self.titles({"q": "Whalefall 2019"}), [], "falsches Jahr")
+        self.assertEqual(self.titles({"q": "Whale 2026"}), [], "nur der ganze Name zählt")
+        self.assertEqual(self.titles({"q": "Klara und die Sonne 2026"}),
+                         ["klara.und.die.sonne.2026.GERMAN.DL.1080p.WEB.H264-MGE"])
+        self.assertEqual(self.titles({"imdbid": "0110357"}, movie=True),
+                         ["der.könig.der.löwen.1994.german.1080p.web.h264-wvf"], "per ID, mit Umlauten")
+        self.assertEqual(self.titles({"q": "Evil"}), [], "kurzer Titel ohne Jahr: nicht 'Live'")
+        self.assertEqual(self.titles({"q": "Live 2003"}), ["Live.2003.German.1080p.WEB.h264-GRP"])
+        self.assertEqual(self.titles({"q": "Anna 2019"}), ["Anna.2019.German.1080p.WEB.h264-GRP"], "Palindrom bleibt")
+        self.db.has_fts = lambda conn: False
+        self.assertEqual(self.titles({"q": "Whalefall 2026"}), whale, "auch ohne Volltextindex")
+
+    def test_group_prefix(self):
+        self.add("sundry-der.koenig.der.loewen.german.dl.2160p.web.h265")
+        self.add("Der.Koenig.der.Loewen.German.1080p.WEB.h264-GRP")
+        self.add("sundry-der.koenig.der.loewen.2.german.2160p.web.h265")
+        self.add("mini-max.s01e01.german.720p.web.h264")
+        lion, undated = "der.koenig.der.loewen.german.dl.2160p.web.h265", "Der.Koenig.der.Loewen.German.1080p.WEB.h264-GRP"
+        found = self.titles({"imdbid": "0110357"}, movie=True)
+        self.assertIn(lion, found)
+        self.assertIn(undated, found, "Vorsatz-Treffer allein: Versuch ohne Jahr läuft trotzdem")
+        dated = "Der.Koenig.der.Loewen.1994.German.1080p.BluRay.x264-GRP"
+        self.add(dated)
+        self.assertEqual(self.titles({"imdbid": "0110357"}, movie=True), [dated, lion],
+                         "auch neben Treffern mit Jahr, aber kein anderer Teil")
+        self.assertEqual(self.titles({"q": "mini max"}), ["mini-max.s01e01.german.720p.web.h264"], "echter Titel bleibt")
+
     def test_language_attributes(self):
         L = self.normalize.languages
         self.assertEqual(L("Film.2020.1080p.WEB-DL.x264-GRP"), ([], []), "6: WEB-DL ist kein Dual Language")

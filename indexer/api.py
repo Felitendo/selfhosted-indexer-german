@@ -109,6 +109,37 @@ def _text_clause(q, use_fts):
     return ("(" + " AND ".join(parts) + ")", args) if parts else (None, [])
 
 
+def _exact_clause(alts, use_fts):
+    """Namen, die die normale Suche nicht findet: rückwärts geschrieben, oder mit Gruppen-Vorsatz und
+    ohne Jahr, obwohl eines gesucht ist. Nur exakt: ganzer Name am Anfang, direkt danach Jahr,
+    Sprache oder Staffel. -> (SQL | None, args, Regex der Rückwärtsnamen | None)"""
+    phrases, globs, rev = [], [], []
+    for a in alts:
+        m = YEAR_TAIL.search(a)
+        name, year = (a[:m.start()], m.group(0)[1:]) if m else (a, "")
+        for n in normalize.reversed_names(name):
+            if year:
+                phrases.append(n + year)
+                globs.append(f"{n}{year}*")
+                rev.append(f"({n}){year}")
+            elif len(n) >= 5:  # ohne Jahr strenger, sonst fände "Evil" den Film "Live"
+                phrases.append(n)
+                globs += [f"{n}[12][0-9][0-9][0-9]*", f"{n}german*", f"{n}s[0-9]*"]
+                rev.append(rf"({n})(?:[12]\d{{3}}|german|s\d)")
+        if year and len(normalize.compact(name)) >= 3:
+            n = f"{normalize.GROUP_PREFIX}{normalize.compact(name)}german"
+            phrases.append(n)
+            globs.append(f"{n}*")
+    if not globs:
+        return None, [], None
+    sql, args = "(" + " OR ".join(["title_compact GLOB ?"] * len(globs)) + ")", globs
+    if use_fts:
+        sql = f"(id IN (SELECT rowid FROM releases_fts WHERE releases_fts MATCH ?) AND {sql})"
+        args = [" OR ".join(f'title_compact : "{p}"' for p in dict.fromkeys(phrases))] + globs
+    rx = re.compile("|".join(f"(?:{r})" for r in rev)) if rev else None
+    return sql, args, rx
+
+
 ID_PARAMS = ("imdbid", "tmdbid", "tvdbid")
 YEAR_TAIL = re.compile(r"[\s._-](?:19|20)\d{2}$")
 # t=search mit Folge am Ende (AIOStreams "Forced Query": "emily in paris S06E10" / "… S06")
@@ -187,6 +218,10 @@ def search(params, tv=False, movie=False, _strict_year=True):
         if sql:
             clauses.append(sql)
             args += a_args
+    sql, a_args, reversed_re = _exact_clause(alts, use_fts)
+    if sql:
+        clauses.append(sql)
+        args += a_args
     if clauses:
         where.append("(" + " OR ".join(clauses) + ")")
     date_ep = DATE_EP.match(str(params.get("ep", "")).strip()) if tv_like else None
@@ -230,12 +265,16 @@ def search(params, tv=False, movie=False, _strict_year=True):
         where.append("posted >= ?")
         args.append(int(time.time()) - maxage * 86400)
     sql_where = " WHERE " + " AND ".join(where) if where else ""
-    total = conn.execute(f"SELECT COUNT(*) FROM releases{sql_where}", args).fetchone()[0]
-    if not total and year_applied:
+    # Treffer mit Gruppen-Vorsatz tragen kein Jahr: sie allein ersetzen den Versuch ohne Jahr nicht
+    total, unprefixed = conn.execute(
+        f"SELECT COUNT(*), COUNT(CASE WHEN title_compact NOT GLOB '{normalize.GROUP_PREFIX}*' THEN 1 END)"
+        f" FROM releases{sql_where}", args).fetchone()
+    if not unprefixed and year_applied:
         return search(params, tv=tv, movie=movie, _strict_year=False)
     rows = conn.execute(
         f"SELECT * FROM releases{sql_where} ORDER BY posted DESC LIMIT ? OFFSET ?", args + [limit, offset]
     ).fetchall()
+    rows = [{**dict(r), "title": normalize.display_title(r["title"], reversed_re)} for r in rows]
     return rows, total, offset
 
 
