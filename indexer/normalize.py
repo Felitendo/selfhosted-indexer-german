@@ -18,6 +18,7 @@ SPAM_RES = [
     re.compile(r"\[[^\]]*@\s*EFNet[^\]]*\]", re.I),                        # [#a.b.teevee@EFNet]
     re.compile(r"\[\s*(?:FULL|PRiVATE|REPOST|RE-?UP|PART\s*\d+(?:\s*of\s*\d+)?)\s*\]", re.I),
     re.compile(r"\[\s*\d+\s*\]"),                                         # [123456]
+    re.compile(r"\bID\s*-\s*\d{6,}\s*-", re.I),                           # ID - 1279118447 - (illuminatenboard)
 ]
 FILE_COUNTER_RES = [
     re.compile(r"[\[\(]\s*\d+\s*(?:/|of)\s*\d+\s*[\]\)]", re.I),          # [01/50] (01 of 50)
@@ -25,6 +26,15 @@ FILE_COUNTER_RES = [
 ]
 BRACKET_RE = re.compile(r"\[\s*([^\[\]]+?)\s*\]")
 FILE_TOTAL_RE = re.compile(r"[\[\(]\s*\d+\s*(?:/|of)\s*(\d+)\s*[\]\)]", re.I)
+# usenet-space-cowboys: "datei.r74" >< 077/102 (8,71 GB) >< 95,37 MB >
+FILE_TOTAL_BOARD_RE = re.compile(r"><\s*\d+/(\d+)\s*\(")
+# Voller Release-Name irgendwo im Betreff. Boards schrieben ihn in ihre Werbung, der Dateiname war nur ein
+# Kürzel: <<<Nimue>>><<<Film.1971.German.1080p.BluRay.x264-GRP>>> … "d-film-1080p.r74"
+RELEASE_NAME_RE = re.compile(
+    r"(?<![\w.\-])(?=[\w.\-']*[._\-](?:german|deutsch)[._\-])"
+    r"(?=[\w.\-']*[._\-](?:2160p|1080[pi]|720p|x26[45]|h\.?26[45]|avc|hevc|xvid|divx|blu-?ray|bdrip|brrip|dvdrip|"
+    r"dvd[59r]?|hdtv|dvb|web|web-?dl|web-?rip)(?![a-z0-9]))[^\W_][\w.\-']{11,}", re.I)
+RELEASE_AD_RE = re.compile(r"(-[A-Za-z0-9]+)_[\w.\-]*(?:usenet|\.(?:info|org|com|net))[\w.\-]*$", re.I)  # …-GRP_board.info
 # Werbung/Board-Namen, die nie ein Release-Titel sind
 SPONSOR_RE = re.compile(r"www\.|https?://|usenet|\.(?:com|org|net|info|online|biz)\b|powered\s+by|sponsored", re.I)
 WORD_RE = re.compile(r"[A-Za-zÄÖÜäöüß0-9]{2,}")
@@ -140,6 +150,15 @@ def parse_subject(subject):
     else:
         title = stem if release_like(stem) else ""
     title = _clean(_strip_ext(_clean(title)))
+    # 7. Nichts Deutsches gefunden: steht der volle Release-Name in der entfernten Werbung?
+    # Nur dann, damit alle bisher erkannten Titel (und ihre Zuordnung in der DB) gleich bleiben.
+    if not is_german(title, filename) or not title:
+        m = RELEASE_NAME_RE.search(s)
+        if m:
+            title = _clean(RELEASE_AD_RE.sub(r"\1", _strip_ext(m.group(0))))
+    if not file_total:
+        fc = FILE_TOTAL_BOARD_RE.search(s)
+        file_total = int(fc.group(1)) if fc else 0
     return {"title": title, "filename": filename, "file_key": file_key, "part": part, "total": total,
             "file_total": file_total}
 
